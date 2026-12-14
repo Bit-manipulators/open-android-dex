@@ -152,6 +152,9 @@ jobs:
 
           cd ..
 
+          # Copy public key into repo root for apt-key installation
+          cp open-android-dex.gpg repo/open-android-dex.gpg
+
       - name: Deploy to GitHub Pages (gh-pages)
         uses: peaceiris/actions-gh-pages@v4
         with:
