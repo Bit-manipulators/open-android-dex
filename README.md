@@ -287,7 +287,7 @@ curl -fsSL https://bit-manipulators.github.io/open-android-dex/open-android-dex.
   | sudo tee /etc/apt/keyrings/open-android-dex.asc > /dev/null
 
 # 3. Add the repository to your sources list
-echo "deb [signed-by=/etc/apt/keyrings/open-android-dex.asc] \
+echo "deb [arch=amd64 signed-by=/etc/apt/keyrings/open-android-dex.asc] \
   https://bit-manipulators.github.io/open-android-dex/debian stable main" \
   | sudo tee /etc/apt/sources.list.d/open-android-dex.list
 
