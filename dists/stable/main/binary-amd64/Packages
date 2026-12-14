@@ -1,0 +1,24 @@
+Package: open-android-dex
+Version: 2.0.4-1
+Architecture: amd64
+Maintainer: Bit-manipulators <maintainers@bit-manipulators.github.io>
+Depends: python3 (>= 3.10), python3-gi, gir1.2-gtk-4.0, gir1.2-gdk-4.0,
+         gir1.2-pango-1.0, adb, scrcpy
+Filename: pool/main/o/open-android-dex/open-android-dex_2.0.4-1_amd64.deb
+Size: 7951850
+MD5sum: 1ed610d602f0f010214f6f25dd4e9ae4
+SHA1: 027f57d16b2794c7e69030bf17cbb28891e277d8
+SHA256: bb25a6f08b0ba286c71e55ae520f66566204feb4a14c94f814a27915c99dfe5a
+Section: x11
+Priority: optional
+Homepage: https://github.com/Bit-manipulators/open-android-dex
+Description: Open Android DeX - Android desktop workstation for Linux
+ Open Android DeX transforms your Android smartphone or tablet into a
+ multi-window workstation under Linux (Wayland and X11), featuring
+ resizable floating windows, an interactive DeX taskbar, app drawer,
+ low-latency screen streaming, and keyboard/mouse/touchpad input mapping.
+ .
+ An Android device with USB Debugging enabled (Android 10-16, API 29-36)
+ is required for real device mirroring; use --demo to try it without a
+ phone.
+

@@ -1,0 +1,40 @@
+-----BEGIN PGP SIGNED MESSAGE-----
+Hash: SHA512
+
+Origin: Open Android DeX
+Label: Open Android DeX
+Suite: stable
+Version: 2.0.4
+Codename: stable
+Architectures: amd64
+Components: main
+Description: Open Android DeX APT repository
+Acquire-By-Hash: yes
+MD5Sum:
+ b27927305f84f1c454b57a49ab5fc70e 1094 dists/stable/main/binary-amd64/Packages
+SHA1:
+ ab1d1833ae0c8504a304978fc230e467c20e0517 1094 dists/stable/main/binary-amd64/Packages
+SHA256:
+ 255470d90401f7b86d179115ccddc72a14e011bde7c63cba7d03ac4ee33cd7ad 1094 dists/stable/main/binary-amd64/Packages
+MD5Sum:
+ 99155a4741ea748a44b821abe1106fe7 688 dists/stable/main/binary-amd64/Packages.gz
+SHA1:
+ ebb4d451d5065633377030443226f1f0629df7f2 688 dists/stable/main/binary-amd64/Packages.gz
+SHA256:
+ 79a89e867fb25e9ef35245013b573f38455da40e2e4a2be104b22cb0ae7ce89b 688 dists/stable/main/binary-amd64/Packages.gz
+-----BEGIN PGP SIGNATURE-----
+
+iQIzBAEBCgAdFiEEXCBrJGiiH77FdpVlZfYskiVq2TgFAmsf/CMACgkQZfYskiVq
+2Th+uQ/+MT2ZOwy/zfvwSb+GRoRiSMrAyARHR3v9x2aTOQC/urDBHdbZTz1MNkmA
+zvGhXlQZF9K2/zxRbroUj2oc/+6omUKdm8M/B7KQW64CB58SzXHkGLrccD0dkYhI
+lNRY7ytsstoQwIKw1qSikbdHnVugqtyMmv+h4Xvbw2phLhyYFhGcgQqimC1jyKs3
++Vk47Jz8SVH8uGzMo5LVwYQOcy0i4mbPcCxMmzqxTq6uja4yU/GFqaKF1jE2DX4Z
+SMGudo78pPGFVS8SuSMpqC+dvxcenllesGSJ5UMndpFSDPmPWWSQF8BvamdMNOod
+GS/euf2pYggiQCv+RRCaDOAb+OrVciS+sE+4lch3CUdfI9AG22BID+gzvGvBgFht
+CvFUJoyicKDH9uFlA3moaIYe5pRqzlz+QLknUq4XT9tUxfiiLdGGeayWQ+smLXY1
+Pn61nUTH/2FtxAmwV9n4Q1Ytwx19mnN5whebJbSCt0o4/hKRqeTHKWAyeanl1GDI
+AzaCipm4QZxnNag8giAa8uypFX30Msx0hrhkjKvTUpalySqQfd4o7Wj0vH3x2eaG
+nSujyV7AGAleC/2Rvw0I5cL7I3Ea/q/IH4EZ3eDwIvNu7SElSFwN/3gbGZUyL8Z3
+XiXLYJMb+OFMF/y81kDL9uDbVBgv7NRILx2JLGQzu6AB0nk8wgY=
+=Ll+m
+-----END PGP SIGNATURE-----
