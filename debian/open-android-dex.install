@@ -1,0 +1,6 @@
+usr/bin/open-android-dex
+usr/share/open-android-dex/app.py
+usr/share/open-android-dex/*.py
+usr/share/open-android-dex/assets/*
+usr/share/applications/open-android-dex.desktop
+usr/share/pixmaps/open-android-dex.png

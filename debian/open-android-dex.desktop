@@ -1,0 +1,10 @@
+[Desktop Entry]
+Name=Open Android DeX
+GenericName=Android Desktop Workstation
+Comment=Transform your Android phone into a multi-window desktop workstation
+Exec=open-android-dex %F
+Icon=open-android-dex
+Terminal=false
+Type=Application
+Categories=System;DesktopSettings;GTK;
+Keywords=android;scrcpy;adb;dex;desktop;

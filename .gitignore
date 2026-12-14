@@ -15,4 +15,8 @@ build/
 .gradle/
 android_companion/.gradle/
 
+# Debian packaging build artifacts
+debian/pkg/
+*.deb
+
 

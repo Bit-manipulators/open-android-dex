@@ -269,6 +269,75 @@ open-android-dex
 
 ---
 
+## 📦 Installation via APT (Debian / Ubuntu)
+
+Open Android DeX can be installed with `apt install` once the project's APT
+repository is added to your system.
+
+### One-time: add the Open Android DeX APT repository
+
+```bash
+# 1. Install prerequisites
+sudo apt-get update
+sudo apt-get install -y curl gnupg apt-transport-https software-properties-common
+
+# 2. Add the repository signing key
+sudo install -d -m 0755 /etc/apt/keyrings
+curl -fsSL https://github.com/Bit-manipulators/open-android-dex/releases/download/v2.0.4/open-android-dex.gpg \
+  | sudo tee /etc/apt/keyrings/open-android-dex.asc > /dev/null
+
+# 3. Add the repository to your sources list
+echo "deb [signed-by=/etc/apt/keyrings/open-android-dex.asc] \
+  https://github.com/Bit-manipulators/open-android-dex/releases/download/v2.0.4/debian stable main" \
+  | sudo tee /etc/apt/sources.list.d/open-android-dex.list
+
+# 4. Refresh the package index
+sudo apt-get update
+```
+
+> ⚠️ Replace the key/repo URLs above with the actual hosts where you publish the
+> signed APT repository (the URLs shown are examples). If you are building the
+> package yourself, see [`scripts/build_deb.sh`](scripts/build_deb.sh) and the
+> "Self-hosted APT repository" notes below.
+
+### Install the package
+
+```bash
+sudo apt-get install -y open-android-dex
+```
+
+### Launch
+
+```bash
+open-android-dex
+
+# Demo mode (no Android phone required)
+open-android-dex --demo
+```
+
+The package also registers an `Open Android DeX` entry in your desktop
+application menu (`.desktop` file + icon).
+
+### Self-hosted APT repository (optional)
+
+To host your own repository so others can `apt install` from it:
+
+```bash
+# Build the .deb
+./scripts/build_deb.sh
+
+# Serve the .deb from any web directory, then generate indexes:
+#   apt-ftparchive packages . > Packages
+#   apt-ftparchive release . > Release
+#   gpg --default-key <key> --detach-sign -a Release
+# Point clients at the directory serving Packages/Release and add it with:
+#   echo "deb [signed-by=/etc/apt/keyrings/yourrepo.asc] http://your.repo/ stable main" \
+#     | sudo tee /etc/apt/sources.list.d/yourrepo.list
+#   sudo apt-get update && sudo apt-get install open-android-dex
+```
+
+---
+
 ## Testing & Quality Assurance
 
 The repository includes a zero-dependency test runner and full CI integration:
