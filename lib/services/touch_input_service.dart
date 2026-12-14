@@ -9,10 +9,11 @@ typedef AdbRunner = Future<ProcessResult> Function(List<String> args);
 
 /// Service responsible for mapping user gestures, touchpad interactions,
 /// two-finger scrolling, and keyboard input from the desktop viewport to Android.
+///
+/// Each window/viewport should have its own instance so that touch/scroll
+/// state is not shared between multiple concurrent app windows.
 class TouchInputService {
-  static final TouchInputService _instance = TouchInputService._internal();
-  factory TouchInputService() => _instance;
-  TouchInputService._internal();
+  TouchInputService();
 
   /// Pluggable ADB command runner for tests and custom dispatchers.
   AdbRunner adbRunner =
@@ -193,7 +194,7 @@ class TouchInputService {
     if (!_isDragging) return;
 
     final now = DateTime.now();
-    if (now.difference(_lastMoveTime).inMilliseconds < 120) {
+    if (now.difference(_lastMoveTime).inMilliseconds < 50) {
       return;
     }
     _lastMoveTime = now;
@@ -463,7 +464,7 @@ class TouchInputService {
 
     // Reset trailing flush timer
     _scrollFlushTimer?.cancel();
-    _scrollFlushTimer = Timer(const Duration(milliseconds: 50), () {
+    _scrollFlushTimer = Timer(const Duration(milliseconds: 25), () {
       _dispatchScrollQueue();
     });
 
@@ -475,7 +476,7 @@ class TouchInputService {
     final totalDevDist =
         math.sqrt(devDeltaX * devDeltaX + devDeltaY * devDeltaY);
 
-    if (totalDevDist >= 15.0 && !_isDispatchingScroll) {
+    if (totalDevDist >= 10.0 && !_isDispatchingScroll) {
       _dispatchScrollQueue();
     }
   }
@@ -516,7 +517,7 @@ class TouchInputService {
 
         // Scale stroke distance so even small touchpad movements comfortably overcome
         // Android's touch slop (~24-48px) and produce natural momentum/fling
-        final strokeDist = (rawDist * 4.0).clamp(180.0, 850.0);
+        final strokeDist = (rawDist * 4.0).clamp(120.0, 600.0);
 
         final anchor = normalizeCoordinates(
           localX: _scrollAnchor.dx,
@@ -581,8 +582,8 @@ class TouchInputService {
           break;
         }
 
-        // Adaptive duration: 75ms - 130ms for natural fling velocity
-        final durationMs = (effectiveLen * 0.18).clamp(75.0, 130.0).round();
+        // Adaptive duration: 40ms - 80ms for faster response
+        final durationMs = (effectiveLen * 0.18).clamp(40.0, 80.0).round();
 
         final args = ['-s', serial, 'shell', 'input'];
         if (_activeScrollDisplayId != null && _activeScrollDisplayId! > 0) {

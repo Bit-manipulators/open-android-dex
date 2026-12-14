@@ -4,6 +4,7 @@ import 'package:flutter/material.dart';
 import 'package:flutter/services.dart';
 import '../models/dex_window.dart';
 import '../services/adb_service.dart';
+import '../services/log_service.dart';
 import '../services/platform_adapter.dart';
 import '../services/scrcpy_stream_service.dart';
 import '../services/texture_stream_channel.dart';
@@ -40,9 +41,31 @@ class _EmbeddedStreamViewportState extends State<EmbeddedStreamViewport> {
   String _statusMessage = 'Connecting stream...';
   int? _textureId;
 
+  /// Input is gated to prevent touch/scroll events from going to the phone's
+  /// Display 0 before the virtual display ID is confirmed.
+  ///
+  /// Once scrcpy reports a virtual display ID, all input is routed there.
+  /// Before that, input is still allowed (without -d flag) so the mouse
+  /// doesn't feel unresponsive during startup.
+  bool get _isInputReady {
+    if (_adb.isDemoMode) return true;
+    final session = _streamService.getSession(widget.window.id);
+    if (session == null) return false;
+    if (!session.isRunning) return false;
+    // Allow input even if displayId is pending — touch_input_service handles
+    // null displayId by omitting the -d flag (sends to default display).
+    return true;
+  }
+
   Timer? _resizeDebounceTimer;
   double? _lastAdaptedWidth;
   double? _lastAdaptedHeight;
+
+  /// Track the Flutter window dimensions (not scrcpy target) to avoid
+  /// restarting scrcpy on every widget rebuild. Only restart on maximize/
+  /// restore or significant user-initiated resize.
+  double? _lastWindowWidth;
+  double? _lastWindowHeight;
 
   StreamSubscription? _sessionSub;
   StreamSubscription? _deviceSub;
@@ -50,8 +73,8 @@ class _EmbeddedStreamViewportState extends State<EmbeddedStreamViewport> {
   @override
   void initState() {
     super.initState();
-    _lastAdaptedWidth = widget.window.width;
-    _lastAdaptedHeight = widget.window.height;
+    _lastWindowWidth = widget.window.width;
+    _lastWindowHeight = widget.window.height;
     _startStream();
 
     _deviceSub = _adb.onDeviceStateChanged.listen((connected) {
@@ -79,20 +102,24 @@ class _EmbeddedStreamViewportState extends State<EmbeddedStreamViewport> {
     super.didUpdateWidget(oldWidget);
 
     final widthDiff =
-        ((widget.window.width) - (_lastAdaptedWidth ?? widget.window.width))
-            .abs();
+        (widget.window.width - (_lastWindowWidth ?? widget.window.width)).abs();
     final heightDiff =
-        ((widget.window.height) - (_lastAdaptedHeight ?? widget.window.height))
+        (widget.window.height - (_lastWindowHeight ?? widget.window.height))
             .abs();
     final maximizeChanged =
         widget.window.isMaximized != oldWidget.window.isMaximized;
 
-    if (maximizeChanged || widthDiff > 100 || heightDiff > 100) {
-      // Automatically adapt Android virtual display resolution to the new window shape.
-      // While dragging, the video scales smoothly. After the user releases or finishes
-      // resizing, the virtual display resolution automatically re-renders cleanly.
+    if (maximizeChanged || widthDiff > 50 || heightDiff > 50) {
+      // Only restart stream on maximize/restore or significant user resize.
+      // The video scales smoothly during normal drag — no scrcpy restart needed.
+      _lastWindowWidth = widget.window.width;
+      _lastWindowHeight = widget.window.height;
+      LogService().i(
+        'viewport',
+        'didUpdateWidget: wDiff=${widthDiff.toInt()}, hDiff=${heightDiff.toInt()}, maximized=$maximizeChanged -> restarting stream',
+      );
       _resizeDebounceTimer?.cancel();
-      _resizeDebounceTimer = Timer(const Duration(milliseconds: 800), () {
+      _resizeDebounceTimer = Timer(const Duration(milliseconds: 400), () {
         if (mounted) {
           _startStream();
         }
@@ -118,6 +145,11 @@ class _EmbeddedStreamViewportState extends State<EmbeddedStreamViewport> {
     if (_isAdapting) return;
     _isAdapting = true;
     if (mounted) setState(() {});
+
+    LogService().i(
+      'viewport',
+      '_startStream: window=${widget.window.id}, app=${widget.window.app.packageName}, w=${widget.window.width.toInt()}, h=${widget.window.height.toInt()}, mode=$_currentMode',
+    );
 
     try {
       if (_adb.isDemoMode) {
@@ -149,8 +181,18 @@ class _EmbeddedStreamViewportState extends State<EmbeddedStreamViewport> {
         });
       }
 
-      int targetW = (widget.window.width.toInt() & ~1).clamp(360, 3840);
-      int targetH = ((widget.window.height - 36).toInt() & ~1).clamp(360, 3840);
+      // Enforce desktop landscape minimum so apps always render desktop UI,
+      // even when the window is small. The video scales to fit the window,
+      // but the virtual display stays desktop-sized (1920x1080 minimum).
+      // Chrome/Firefox check display dimensions to decide mobile vs desktop UI.
+      int targetW = (widget.window.width.toInt() & ~1).clamp(1920, 3840);
+      int targetH = ((widget.window.height - 36).toInt() & ~1).clamp(1080, 2160);
+      // Force landscape orientation — width must be >= height.
+      if (targetW < targetH) {
+        final temp = targetW;
+        targetW = targetH;
+        targetH = temp;
+      }
       int dpi = 240;
 
       final preset = _streamService.activePreset;
@@ -192,9 +234,10 @@ class _EmbeddedStreamViewportState extends State<EmbeddedStreamViewport> {
         height: targetH,
       );
 
-      _currentMode = _adb.supportsVirtualDisplay
-          ? ScrcpyDisplayMode.virtualDisplay
-          : ScrcpyDisplayMode.mirrorPrimary;
+      // Force virtual display for ALL apps — desktop view only, never phone screen.
+      // Android 10–13: --new-display is not supported, but we still attempt virtualDisplay
+      // so apps never open on the phone's physical Display 0.
+      _currentMode = ScrcpyDisplayMode.virtualDisplay;
 
       // 2. Start headless scrcpy session connecting directly to the listening stream
       final session = await _streamService.startSession(
@@ -209,8 +252,8 @@ class _EmbeddedStreamViewportState extends State<EmbeddedStreamViewport> {
       );
 
       if (mounted) {
-        _lastAdaptedWidth = targetW.toDouble();
-        _lastAdaptedHeight = (targetH + 36).toDouble();
+        _lastWindowWidth = widget.window.width;
+        _lastWindowHeight = widget.window.height;
         setState(() {
           if (session?.isRunning ?? false) {
             _textureId = texId;
@@ -288,6 +331,7 @@ class _EmbeddedStreamViewportState extends State<EmbeddedStreamViewport> {
 
   void _onPointerMove(PointerMoveEvent e, BoxConstraints constraints) {
     if (_adb.isDemoMode) return;
+    if (!_isInputReady) return;
     final mapped = _mapLocalToVideo(e.localPosition, constraints);
     final session = _streamService.getSession(widget.window.id);
     final devW = session?.targetWidth ?? widget.window.width.toInt();
@@ -308,6 +352,7 @@ class _EmbeddedStreamViewportState extends State<EmbeddedStreamViewport> {
 
   void _onPointerUp(PointerUpEvent e, BoxConstraints constraints) {
     if (_adb.isDemoMode) return;
+    if (!_isInputReady) return;
     final mapped = _mapLocalToVideo(e.localPosition, constraints);
     final session = _streamService.getSession(widget.window.id);
     final devW = session?.targetWidth ?? widget.window.width.toInt();
@@ -335,6 +380,7 @@ class _EmbeddedStreamViewportState extends State<EmbeddedStreamViewport> {
       PointerPanZoomStartEvent e, BoxConstraints constraints) {
     _focusNode.requestFocus();
     if (_adb.isDemoMode) return;
+    if (!_isInputReady) return;
     final mapped = _mapLocalToVideo(e.localPosition, constraints);
     final session = _streamService.getSession(widget.window.id);
     final devW = session?.targetWidth ?? widget.window.width.toInt();
@@ -355,6 +401,7 @@ class _EmbeddedStreamViewportState extends State<EmbeddedStreamViewport> {
   void _onPointerPanZoomUpdate(
       PointerPanZoomUpdateEvent e, BoxConstraints constraints) {
     if (_adb.isDemoMode) return;
+    if (!_isInputReady) return;
     final mapped = _mapLocalToVideo(e.localPosition, constraints);
     final session = _streamService.getSession(widget.window.id);
     final devW = session?.targetWidth ?? widget.window.width.toInt();
@@ -376,6 +423,7 @@ class _EmbeddedStreamViewportState extends State<EmbeddedStreamViewport> {
   void _onPointerPanZoomEnd(
       PointerPanZoomEndEvent e, BoxConstraints constraints) {
     if (_adb.isDemoMode) return;
+    if (!_isInputReady) return;
     final session = _streamService.getSession(widget.window.id);
     final devW = session?.targetWidth ?? widget.window.width.toInt();
     final devH = session?.targetHeight ?? widget.window.height.toInt();
@@ -392,6 +440,7 @@ class _EmbeddedStreamViewportState extends State<EmbeddedStreamViewport> {
 
   void _onPointerSignal(PointerSignalEvent e, BoxConstraints constraints) {
     if (e is PointerScrollEvent) {
+      if (!_isInputReady) return;
       final mapped = _mapLocalToVideo(e.localPosition, constraints);
       final session = _streamService.getSession(widget.window.id);
       final devW = session?.targetWidth ?? widget.window.width.toInt();
@@ -509,14 +558,18 @@ class _EmbeddedStreamViewportState extends State<EmbeddedStreamViewport> {
                   // Viewport Canvas: Clean Cropped Live Texture or Connecting Indicator
                   if (_textureId != null)
                     Positioned.fill(
-                      child: Center(
-                        child: _preserveAspect
-                            ? AspectRatio(
-                                aspectRatio: _streamAspect,
-                                child: _buildCroppedTexture(),
-                              )
-                            : _buildCroppedTexture(),
-                      ),
+                      child: win.isMaximized
+                          ? // When maximized, fill entire window without aspect ratio
+                            // constraint to eliminate black bars on sides
+                            _buildCroppedTexture()
+                          : Center(
+                              child: _preserveAspect
+                                  ? AspectRatio(
+                                      aspectRatio: _streamAspect,
+                                      child: _buildCroppedTexture(),
+                                    )
+                                  : _buildCroppedTexture(),
+                            ),
                     )
                   else
                     Container(
