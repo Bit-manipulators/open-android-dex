@@ -5,10 +5,10 @@ Maintainer: Bit-manipulators <maintainers@bit-manipulators.github.io>
 Depends: python3 (>= 3.10), python3-gi, gir1.2-gtk-4.0, gir1.2-gdk-4.0,
          gir1.2-pango-1.0, adb, scrcpy
 Filename: pool/main/o/open-android-dex/open-android-dex_2.0.4-1_amd64.deb
-Size: 7951850
-MD5sum: 1ed610d602f0f010214f6f25dd4e9ae4
-SHA1: 027f57d16b2794c7e69030bf17cbb28891e277d8
-SHA256: bb25a6f08b0ba286c71e55ae520f66566204feb4a14c94f814a27915c99dfe5a
+Size: 7951846
+MD5sum: 74a3f7221c0733d8ab31bc6685a45e15
+SHA1: 79db33ba72069512323392f582c98909b1807c5d
+SHA256: b8fe0c6de5d599b8ae264bba0b7dd044396c628f4ff69c95950ce9f803f9f694
 Section: x11
 Priority: optional
 Homepage: https://github.com/Bit-manipulators/open-android-dex

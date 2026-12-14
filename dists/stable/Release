@@ -8,14 +8,14 @@ Components: main
 Description: Open Android DeX APT repository
 Acquire-By-Hash: yes
 MD5Sum:
- b27927305f84f1c454b57a49ab5fc70e 1094 dists/stable/main/binary-amd64/Packages
+ 9ab424eb9f72cd245cad4ee731810bb7 1094 dists/stable/main/binary-amd64/Packages
 SHA1:
- ab1d1833ae0c8504a304978fc230e467c20e0517 1094 dists/stable/main/binary-amd64/Packages
+ 42cf9bd9e0d2f0e5f160b6fb7b1548acadc09029 1094 dists/stable/main/binary-amd64/Packages
 SHA256:
- 255470d90401f7b86d179115ccddc72a14e011bde7c63cba7d03ac4ee33cd7ad 1094 dists/stable/main/binary-amd64/Packages
+ a26747a7e1db5d9fe2726d23145984b899eca3204c72b0c5fe96b83f58b033a4 1094 dists/stable/main/binary-amd64/Packages
 MD5Sum:
- 99155a4741ea748a44b821abe1106fe7 688 dists/stable/main/binary-amd64/Packages.gz
+ 941971c8af4cc8aa3aedbc427a819a51 684 dists/stable/main/binary-amd64/Packages.gz
 SHA1:
- ebb4d451d5065633377030443226f1f0629df7f2 688 dists/stable/main/binary-amd64/Packages.gz
+ 2b1c7276cea257f3ab8cc446e106fee7af81b57d 684 dists/stable/main/binary-amd64/Packages.gz
 SHA256:
- 79a89e867fb25e9ef35245013b573f38455da40e2e4a2be104b22cb0ae7ce89b 688 dists/stable/main/binary-amd64/Packages.gz
+ 8bfbf2cb64a26d36e3083d162ca77fc2e5aa072c96c074c41323b5d625827cf0 684 dists/stable/main/binary-amd64/Packages.gz
