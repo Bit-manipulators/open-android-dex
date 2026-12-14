@@ -1,0 +1,172 @@
+name: Build & Publish APT Repository
+
+on:
+  push:
+    tags:
+      - "v*"
+  workflow_dispatch:
+    inputs:
+      tag_name:
+        description: "Release Tag (e.g. v2.0.4)"
+        required: false
+        default: "v2.0.4"
+
+permissions:
+  contents: write
+
+jobs:
+  build-apt-repo:
+    name: 📦 Build & Publish Signed APT Repo
+    runs-on: ubuntu-latest
+    steps:
+      - name: Checkout Repository
+        uses: actions/checkout@v4
+
+      - name: Install Dependencies
+        run: |
+          sudo apt-get update
+          sudo apt-get install -y --no-install-recommends \
+            dpkg-dev gnupg apt-utils apache2-utils
+
+      - name: Resolve Release Version
+        id: version
+        shell: bash
+        run: |
+          if [ "${{ github.event_name }}" = "workflow_dispatch" ]; then
+            TAG="${{ github.event.inputs.tag_name }}"
+          else
+            TAG="${{ github.ref_name }}"
+          fi
+          # strip leading 'v' for deb version
+          DEB_VER="${TAG#v}"
+          echo "tag=${TAG}" >> $GITHUB_OUTPUT
+          echo "version=${DEB_VER:-2.0.4}" >> $GITHUB_OUTPUT
+
+      - name: Build .deb Package
+        env:
+          VERSION: ${{ steps.version.outputs.version }}
+        run: |
+          chmod +x scripts/build_deb.sh
+          ./scripts/build_deb.sh
+
+      - name: Validate .deb
+        run: |
+          DEB=$(ls open-android-dex_*.deb | head -n 1)
+          if [ -z "$DEB" ] || [ ! -f "$DEB" ]; then
+            echo "❌ Error: .deb artifact was not generated!" >&2
+            exit 1
+          fi
+          dpkg-deb -I "$DEB"
+
+      - name: Generate GPG Signing Key
+        id: gpg
+        run: |
+          GNUPGHOME=$(mktemp -d)
+          export GNUPGHOME
+          chmod 700 "$GNUPGHOME"
+
+          cat > "$GNUPGHOME/gpg-batch" <<EOF
+          %echo Generating Open Android DeX APT key
+          Key-Type: RSA
+          Key-Length: 4096
+          Name-Real: Open Android DeX APT
+          Name-Email: apt@open-android-dex.github.io
+          Expire-Date: 0
+          %no-protection
+          %commit
+          %echo Done
+          EOF
+
+          gpg --batch --generate-key "$GNUPGHOME/gpg-batch"
+
+          # Export public key for the repo
+          FPR=$(gpg --batch --list-keys apt@open-android-dex.github.io \
+            | awk '/pub/{getline; print}' | tr -d ' ')
+          KEYID=$(gpg --batch --list-keys apt@open-android-dex.github.io \
+            | awk '/pub/{print $2}' | cut -d/ -f2)
+
+          gpg --batch --armor --export "$FPR" > open-android-dex.gpg
+          gpg --batch --armor --export-secret-keys "$FPR" > open-android-dex-secret.asc
+
+          echo "fingerprint=$FPR" >> $GITHUB_OUTPUT
+          echo "keyid=$KEYID" >> $GITHUB_OUTPUT
+          echo "gnupghome=$GNUPGHOME" >> $GITHUB_OUTPUT
+
+      - name: Create APT Repository Structure
+        id: repo
+        env:
+          VERSION: ${{ steps.version.outputs.version }}
+          KEYID: ${{ steps.gpg.outputs.keyid }}
+          GPGHOME: ${{ steps.gpg.outputs.gnupghome }}
+        run: |
+          export GNUPGHOME="$GPGHOME"
+          DEB=$(ls open-android-dex_${VERSION}-1_amd64.deb)
+
+          # Clean repo dir
+          rm -rf repo
+          mkdir -p repo/dists/stable/main/binary-amd64
+          mkdir -p repo/pool/main/o/open-android-dex
+
+          # Copy .deb into pool
+          cp "$DEB" repo/pool/main/o/open-android-dex/
+
+          # Generate Packages index
+          cd repo
+          dpkg-scanpackages --arch amd64 pool/main/o/open-android-dex \
+            > dists/stable/main/binary-amd64/Packages
+          gzip -k -f dists/stable/main/binary-amd64/Packages
+
+          # Generate Release file
+          cat > dists/stable/Release <<RELEASE
+          Origin: Open Android DeX
+          Label: Open Android DeX
+          Suite: stable
+          Version: ${VERSION}
+          Codename: stable
+          Architectures: amd64
+          Components: main
+          Description: Open Android DeX APT repository
+          Acquire-By-Hash: yes
+          RELEASE
+
+          # Add checksums
+          for f in dists/stable/main/binary-amd64/Packages \
+                   dists/stable/main/binary-amd64/Packages.gz; do
+            SIZE=$(stat -c%s "$f")
+            MD5=$(md5sum "$f" | awk '{print $1}')
+            SHA1=$(sha1sum "$f" | awk '{print $1}')
+            SHA256=$(sha256sum "$f" | awk '{print $1}')
+            echo "MD5Sum:" >> dists/stable/Release
+            echo " ${MD5} ${SIZE} ${f}" >> dists/stable/Release
+            echo "SHA1:" >> dists/stable/Release
+            echo " ${SHA1} ${SIZE} ${f}" >> dists/stable/Release
+            echo "SHA256:" >> dists/stable/Release
+            echo " ${SHA256} ${SIZE} ${f}" >> dists/stable/Release
+          done
+
+          # Sign Release (detached + inline)
+          gpg --batch --default-key "$KEYID" --detach-sign -a dists/stable/Release
+          gpg --batch --default-key "$KEYID" --clearsign dists/stable/Release
+          mv dists/stable/Release.asc dists/stable/InRelease
+
+          cd ..
+
+      - name: Deploy to GitHub Pages (gh-pages)
+        uses: peaceiris/actions-gh-pages@v4
+        with:
+          github_token: ${{ secrets.GITHUB_TOKEN }}
+          publish_dir: ./repo
+          destination_dir: .
+          keep_files: false
+          commit_message: "chore: update apt repository for ${{ steps.version.outputs.version }}"
+
+      - name: Upload Public Key & .deb as Release Assets
+        uses: softprops/action-gh-release@v2
+        env:
+          GITHUB_TOKEN: ${{ secrets.GITHUB_TOKEN }}
+        with:
+          tag_name: ${{ steps.version.outputs.tag }}
+          files: |
+            open-android-dex.gpg
+            open-android-dex_*.deb
+          generate_release_notes: false

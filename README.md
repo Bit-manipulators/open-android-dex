@@ -283,22 +283,17 @@ sudo apt-get install -y curl gnupg apt-transport-https software-properties-commo
 
 # 2. Add the repository signing key
 sudo install -d -m 0755 /etc/apt/keyrings
-curl -fsSL https://github.com/Bit-manipulators/open-android-dex/releases/download/v2.0.4/open-android-dex.gpg \
+curl -fsSL https://bit-manipulators.github.io/open-android-dex/open-android-dex.gpg \
   | sudo tee /etc/apt/keyrings/open-android-dex.asc > /dev/null
 
 # 3. Add the repository to your sources list
 echo "deb [signed-by=/etc/apt/keyrings/open-android-dex.asc] \
-  https://github.com/Bit-manipulators/open-android-dex/releases/download/v2.0.4/debian stable main" \
+  https://bit-manipulators.github.io/open-android-dex/debian stable main" \
   | sudo tee /etc/apt/sources.list.d/open-android-dex.list
 
 # 4. Refresh the package index
 sudo apt-get update
 ```
-
-> ⚠️ Replace the key/repo URLs above with the actual hosts where you publish the
-> signed APT repository (the URLs shown are examples). If you are building the
-> package yourself, see [`scripts/build_deb.sh`](scripts/build_deb.sh) and the
-> "Self-hosted APT repository" notes below.
 
 ### Install the package
 
@@ -318,9 +313,13 @@ open-android-dex --demo
 The package also registers an `Open Android DeX` entry in your desktop
 application menu (`.desktop` file + icon).
 
-### Self-hosted APT repository (optional)
+### APT repository (managed by CI)
 
-To host your own repository so others can `apt install` from it:
+The official APT repository is built and signed automatically by
+`.github/workflows/apt-repo.yml` on every git tag (`v*`) and deployed to
+GitHub Pages at `https://bit-manipulators.github.io/open-android-dex/`.
+
+To host your own repository instead, see the commented commands below:
 
 ```bash
 # Build the .deb
