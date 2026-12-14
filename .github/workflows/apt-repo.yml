@@ -81,9 +81,9 @@ jobs:
 
           # Export public key for the repo
           FPR=$(gpg --batch --list-keys apt@open-android-dex.github.io \
-            | awk '/pub/{getline; print}' | tr -d ' ')
-          KEYID=$(gpg --batch --list-keys apt@open-android-dex.github.io \
-            | awk '/pub/{print $2}' | cut -d/ -f2)
+            | awk '/^pub/{getline; print}' | tr -d ' \n')
+          # Derive key ID (last 8 hex chars of fingerprint)
+          KEYID="${FPR: -8}"
 
           gpg --batch --armor --export "$FPR" > open-android-dex.gpg
           gpg --batch --armor --export-secret-keys "$FPR" > open-android-dex-secret.asc
@@ -96,7 +96,7 @@ jobs:
         id: repo
         env:
           VERSION: ${{ steps.version.outputs.version }}
-          KEYID: ${{ steps.gpg.outputs.keyid }}
+          FPR: ${{ steps.gpg.outputs.fingerprint }}
           GPGHOME: ${{ steps.gpg.outputs.gnupghome }}
         run: |
           export GNUPGHOME="$GPGHOME"
@@ -144,10 +144,11 @@ jobs:
             echo " ${SHA256} ${SIZE} ${f}" >> dists/stable/Release
           done
 
-          # Sign Release (detached + inline)
-          gpg --batch --default-key "$KEYID" --detach-sign -a dists/stable/Release
-          gpg --batch --default-key "$KEYID" --clearsign dists/stable/Release
-          mv dists/stable/Release.asc dists/stable/InRelease
+          # Sign Release (detached + inline clearsign)
+          gpg --batch --default-key "$FPR" --detach-sign --armor \
+            --output dists/stable/Release.gpg dists/stable/Release
+          gpg --batch --default-key "$FPR" --clearsign \
+            --output dists/stable/InRelease dists/stable/Release
 
           cd ..
 
