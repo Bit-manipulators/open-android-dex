@@ -137,6 +137,8 @@ class ScrcpyStreamService {
   int? customWidth;
   int? customHeight;
   int? customDpi;
+  int maxSize = 1280;
+  int maxFps = 60;
 
   void setResolutionPreset(ResolutionPreset preset,
       {int? customW, int? customH, int? customD}) {
@@ -173,6 +175,8 @@ class ScrcpyStreamService {
     int width = 720,
     int height = 1280,
     int dpi = 240,
+    int? maxSize,
+    int? maxFps,
     String? customPipePath,
   }) async {
     LogService().i(
@@ -218,6 +222,8 @@ class ScrcpyStreamService {
         width: effectiveWidth,
         height: effectiveHeight,
         dpi: effectiveDpi,
+        maxSize: maxSize,
+        maxFps: maxFps,
         customPipePath: customPipePath,
       );
 
@@ -288,6 +294,8 @@ class ScrcpyStreamService {
     required int width,
     required int height,
     required int dpi,
+    int? maxSize,
+    int? maxFps,
     String? customPipePath,
   }) async {
     // 1. Gracefully stop any existing session for this window and wait for port cooldown
@@ -330,6 +338,9 @@ class ScrcpyStreamService {
     _nextPort += 4;
     if (_nextPort > 28000) _nextPort = 27183;
 
+    final effectiveMaxSize = maxSize ?? this.maxSize;
+    final effectiveMaxFps = maxFps ?? this.maxFps;
+
     // Run scrcpy with --no-window so no separate SDL window is opened on Hyprland!
     final args = <String>[
       '-s',
@@ -341,13 +352,18 @@ class ScrcpyStreamService {
       '--record-format=mkv',
       '-b',
       '8M',
-      '--max-fps=60',
+      '--max-fps=$effectiveMaxFps',
       '--stay-awake',
       '--no-audio',
       '--video-buffer=0',
-      '--video-codec-options=i-frame-interval=1',
+      // scrcpy expects comma-separated key[:type]=value pairs; combining both preserves i-frame-interval.
+      '--video-codec-options=i-frame-interval=1,low-latency=1',
       '--start-app=+$packageName',
     ];
+
+    if (effectiveMaxSize > 0) {
+      args.add('--max-size=$effectiveMaxSize');
+    }
 
     if (mode == ScrcpyDisplayMode.virtualDisplay) {
       args.add('--new-display=${evenW}x$evenH/$dpi');
