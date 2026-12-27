@@ -45,21 +45,20 @@ class _EmbeddedStreamViewportState extends State<EmbeddedStreamViewport> {
   /// Display 0 before the virtual display ID is confirmed.
   ///
   /// Once scrcpy reports a virtual display ID, all input is routed there.
-  /// Before that, input is still allowed (without -d flag) so the mouse
-  /// doesn't feel unresponsive during startup.
+  /// In virtualDisplay mode, wait until displayId is assigned so input is never
+  /// accidentally sent to Display 0 (the phone screen).
   bool get _isInputReady {
     if (_adb.isDemoMode) return true;
     final session = _streamService.getSession(widget.window.id);
-    if (session == null) return false;
-    if (!session.isRunning) return false;
-    // Allow input even if displayId is pending — touch_input_service handles
-    // null displayId by omitting the -d flag (sends to default display).
+    if (session == null || !session.isRunning) return false;
+    if (_currentMode == ScrcpyDisplayMode.virtualDisplay &&
+        session.displayId == null) {
+      return false;
+    }
     return true;
   }
 
   Timer? _resizeDebounceTimer;
-  double? _lastAdaptedWidth;
-  double? _lastAdaptedHeight;
 
   /// Track the Flutter window dimensions (not scrcpy target) to avoid
   /// restarting scrcpy on every widget rebuild. Only restart on maximize/

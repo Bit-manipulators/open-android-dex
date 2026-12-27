@@ -174,7 +174,7 @@ void main() {
     });
 
     test(
-        'small high-precision touchpad delta scales into healthy stroke (>160px)',
+        'small high-precision touchpad delta scales into healthy stroke (>=100px)',
         () async {
       await service.sendScroll(
         serial: 'test-device',
