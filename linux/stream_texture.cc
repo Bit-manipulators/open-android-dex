@@ -35,16 +35,20 @@ struct _StreamTexture {
   // - render_buffer: safely owned by Flutter engine render thread during copy_pixels
   // - ready_buffer: latest complete frame waiting for next copy_pixels tick
   // - worker_buffer: actively written to by FFmpeg sws_scale in background thread
+  // - retired_buffers: old render_buffer pointers replaced on resize; freed safely
+  //   once Flutter has moved on to a newer buffer (or in dispose).
   uint8_t* render_buffer;
   uint8_t* ready_buffer;
   uint8_t* worker_buffer;
+  GPtrArray* retired_buffers;
+  GPtrArray* pending_free_buffers;
   size_t buffer_capacity;
   gboolean has_new_frame;
   gboolean notification_pending;
   GMutex mutex;
 
   GThread* worker_thread;
-  gboolean is_running;
+  gint is_running;
 };
 
 G_DEFINE_TYPE(StreamTexture, stream_texture, fl_pixel_buffer_texture_get_type())
@@ -65,7 +69,7 @@ static gboolean on_frame_available_idle(gpointer user_data) {
     if (notif->stream) {
       g_mutex_lock(&notif->stream->mutex);
       notif->stream->notification_pending = FALSE;
-      should_notify = notif->stream->is_running;
+      should_notify = g_atomic_int_get(&notif->stream->is_running);
       g_mutex_unlock(&notif->stream->mutex);
     }
     if (should_notify && notif->registrar && notif->texture) {
@@ -87,6 +91,22 @@ static gboolean stream_texture_copy_pixels(FlPixelBufferTexture* texture,
   StreamTexture* self = STREAM_TEXTURE(texture);
 
   g_mutex_lock(&self->mutex);
+  // Free buffers retired before the previous copy_pixels call (Flutter has already
+  // finished uploading the previous frame once it calls copy_pixels again).
+  if (self->pending_free_buffers && self->pending_free_buffers->len > 0) {
+    for (guint i = 0; i < self->pending_free_buffers->len; i++) {
+      g_free(g_ptr_array_index(self->pending_free_buffers, i));
+    }
+    g_ptr_array_set_size(self->pending_free_buffers, 0);
+  }
+  if (self->retired_buffers && self->retired_buffers->len > 0) {
+    for (guint i = 0; i < self->retired_buffers->len; i++) {
+      g_ptr_array_add(self->pending_free_buffers,
+                      g_ptr_array_index(self->retired_buffers, i));
+    }
+    g_ptr_array_set_size(self->retired_buffers, 0);
+  }
+
   // Atomic buffer exchange: present the newest completed ready_buffer
   if (self->has_new_frame && self->ready_buffer != nullptr) {
     std::swap(self->render_buffer, self->ready_buffer);
@@ -128,6 +148,20 @@ static void stream_texture_dispose(GObject* object) {
     g_free(self->worker_buffer);
     self->worker_buffer = nullptr;
   }
+  if (self->retired_buffers) {
+    for (guint i = 0; i < self->retired_buffers->len; i++) {
+      g_free(g_ptr_array_index(self->retired_buffers, i));
+    }
+    g_ptr_array_free(self->retired_buffers, TRUE);
+    self->retired_buffers = nullptr;
+  }
+  if (self->pending_free_buffers) {
+    for (guint i = 0; i < self->pending_free_buffers->len; i++) {
+      g_free(g_ptr_array_index(self->pending_free_buffers, i));
+    }
+    g_ptr_array_free(self->pending_free_buffers, TRUE);
+    self->pending_free_buffers = nullptr;
+  }
   if (self->source_path) {
     g_free(self->source_path);
     self->source_path = nullptr;
@@ -156,19 +190,21 @@ static void stream_texture_init(StreamTexture* self) {
   self->render_buffer = nullptr;
   self->ready_buffer = nullptr;
   self->worker_buffer = nullptr;
+  self->retired_buffers = g_ptr_array_new();
+  self->pending_free_buffers = g_ptr_array_new();
   self->buffer_capacity = 0;
   self->width = 0;
   self->height = 0;
   self->has_new_frame = FALSE;
   self->notification_pending = FALSE;
   self->worker_thread = nullptr;
-  self->is_running = FALSE;
+  g_atomic_int_set(&self->is_running, FALSE);
   g_mutex_init(&self->mutex);
 }
 
 static int stream_texture_interrupt_cb(void* opaque) {
   StreamTexture* self = (StreamTexture*)opaque;
-  if (!self || !self->is_running) {
+  if (!self || !g_atomic_int_get(&self->is_running)) {
     return 1; // Immediately interrupt any blocking FFmpeg I/O call
   }
   return 0;
@@ -222,7 +258,7 @@ static gpointer stream_texture_worker(gpointer data) {
     fmt_ctx->interrupt_callback.opaque = self;
   }
 
-  while (self->is_running && retries < 300) {
+  while (g_atomic_int_get(&self->is_running) && retries < 300) {
     if (!fmt_ctx) {
       fmt_ctx = avformat_alloc_context();
       if (fmt_ctx) {
@@ -253,8 +289,9 @@ static gpointer stream_texture_worker(gpointer data) {
     g_usleep(50000); // 50ms wait
   }
 
-  if (!fmt_ctx || !self->is_running) {
-    g_printerr("[stream_texture_worker] EXITING: fmt_ctx=%p is_running=%d\n", fmt_ctx, self->is_running);
+  if (!fmt_ctx || !g_atomic_int_get(&self->is_running)) {
+    g_printerr("[stream_texture_worker] EXITING: fmt_ctx=%p is_running=%d\n",
+               fmt_ctx, g_atomic_int_get(&self->is_running));
     if (fmt_ctx) avformat_free_context(fmt_ctx);
     return nullptr;
   }
@@ -357,9 +394,7 @@ static gpointer stream_texture_worker(gpointer data) {
     return nullptr;
   }
 
-  if (hw_decode_active) {
-    g_printerr("[stream_texture] HW decode: VA-API (Intel/AMD GPU)\n");
-  } else {
+  if (!hw_decode_active) {
     g_printerr("[stream_texture] HW decode: unavailable, falling back to software\n");
   }
 #else
@@ -377,21 +412,22 @@ static gpointer stream_texture_worker(gpointer data) {
   AVFrame* frame = av_frame_alloc();
 #ifdef HAVE_VAAPI
   AVFrame* sw_frame = av_frame_alloc();
+  bool hw_status_logged = !hw_decode_active;
 #endif
   AVPacket* pkt = av_packet_alloc();
   SwsContext* sws_ctx = nullptr;
   AVPixelFormat last_pix_fmt = AV_PIX_FMT_NONE;
+  int err_count = 0;
 
-  while (self->is_running) {
+  while (g_atomic_int_get(&self->is_running)) {
     int read_res = av_read_frame(fmt_ctx, pkt);
     if (read_res < 0) {
-      if (read_res == AVERROR_EOF || !self->is_running) {
+      if (read_res == AVERROR_EOF || !g_atomic_int_get(&self->is_running)) {
         g_printerr("[stream_texture_worker] av_read_frame returned EOF or stopped! (res=%d, is_running=%d)\n",
-                   read_res, self->is_running);
+                   read_res, g_atomic_int_get(&self->is_running));
         break;
       }
-      static int s_err_count = 0;
-      if (++s_err_count % 50 == 1) {
+      if (++err_count % 50 == 1) {
         g_printerr("[stream_texture_worker] av_read_frame temp error: %d\n", read_res);
       }
       g_usleep(10000);
@@ -405,6 +441,14 @@ static gpointer stream_texture_worker(gpointer data) {
         while (recv_res == 0) {
           AVFrame* active_frame = frame;
 #ifdef HAVE_VAAPI
+          if (!hw_status_logged) {
+            hw_status_logged = true;
+            if (frame->format == AV_PIX_FMT_VAAPI) {
+              g_printerr("[stream_texture] HW decode: VA-API (Intel/AMD GPU)\n");
+            } else {
+              g_printerr("[stream_texture] HW decode: unavailable, falling back to software\n");
+            }
+          }
           if (frame->format == AV_PIX_FMT_VAAPI) {
             if (!sw_frame) {
               sw_frame = av_frame_alloc();
@@ -442,7 +486,15 @@ static gpointer stream_texture_worker(gpointer data) {
 
               if (self->worker_buffer) g_free(self->worker_buffer);
               if (self->ready_buffer) g_free(self->ready_buffer);
-              if (self->render_buffer) g_free(self->render_buffer);
+              // Defer freeing render_buffer because Flutter's raster thread may still
+              // be reading the pointer returned by the previous copy_pixels call.
+              if (self->render_buffer) {
+                if (self->retired_buffers) {
+                  g_ptr_array_add(self->retired_buffers, self->render_buffer);
+                } else {
+                  g_free(self->render_buffer);
+                }
+              }
 
               self->worker_buffer = new_worker;
               self->ready_buffer = new_ready;
@@ -476,7 +528,7 @@ static gpointer stream_texture_worker(gpointer data) {
               std::swap(self->ready_buffer, self->worker_buffer);
               self->has_new_frame = TRUE;
 
-              if (!self->notification_pending && self->is_running && self->registrar) {
+              if (!self->notification_pending && g_atomic_int_get(&self->is_running) && self->registrar) {
                 self->notification_pending = TRUE;
                 schedule_notif = TRUE;
               }
@@ -519,7 +571,7 @@ StreamTexture* stream_texture_new(FlTextureRegistrar* registrar, const gchar* so
   self->source_path = g_strdup(source_path);
   self->width = (uint32_t)width;
   self->height = (uint32_t)height;
-  self->is_running = TRUE;
+  g_atomic_int_set(&self->is_running, TRUE);
   self->notification_pending = FALSE;
   self->has_new_frame = FALSE;
 
@@ -553,7 +605,7 @@ StreamTexture* stream_texture_new(FlTextureRegistrar* registrar, const gchar* so
 void stream_texture_stop(StreamTexture* self) {
   if (!self) return;
 
-  self->is_running = FALSE;
+  g_atomic_int_set(&self->is_running, FALSE);
   if (self->worker_thread) {
     // Poke the FIFO pipe with non-blocking write to immediately unblock any stuck av_read_frame()
     if (self->source_path) {

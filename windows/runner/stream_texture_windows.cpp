@@ -163,6 +163,14 @@ void StreamTextureWindows::WorkerLoop() {
         5000,
         nullptr);
     pipe_handle_.store(h);
+    // Guard against Stop() racing with CreateNamedPipeA before the handle was stored.
+    if (!is_running_.load() || is_stopped_.load()) {
+      HANDLE old = pipe_handle_.exchange(INVALID_HANDLE_VALUE);
+      if (old != INVALID_HANDLE_VALUE) {
+        CloseHandle(old);
+      }
+      return;
+    }
   }
 
 #ifdef HAVE_FFMPEG
@@ -253,6 +261,10 @@ void StreamTextureWindows::WorkerLoop() {
             AVBufferRef* hw_device_ctx = nullptr;
             bool hw_decode_active = false;
             if (codec_ctx && avcodec_parameters_to_context(codec_ctx, codecpar) >= 0) {
+              // Apply low-delay flags before avcodec_open2 so decoders honor them during init.
+              codec_ctx->flags |= AV_CODEC_FLAG_LOW_DELAY;
+              codec_ctx->flags2 |= AV_CODEC_FLAG2_FAST;
+
               if (DecoderSupportsD3D11VA(codec)) {
                 int hw_err = av_hwdevice_ctx_create(&hw_device_ctx, AV_HWDEVICE_TYPE_D3D11VA,
                                                     nullptr, nullptr, 0);
@@ -280,22 +292,22 @@ void StreamTextureWindows::WorkerLoop() {
 
                 codec_ctx = avcodec_alloc_context3(codec);
                 if (codec_ctx && avcodec_parameters_to_context(codec_ctx, codecpar) >= 0) {
+                  codec_ctx->flags |= AV_CODEC_FLAG_LOW_DELAY;
+                  codec_ctx->flags2 |= AV_CODEC_FLAG2_FAST;
                   open_res = avcodec_open2(codec_ctx, codec, nullptr);
                 }
               }
               codec_opened = (open_res == 0);
             }
 
-            if (codec_opened) {
-              if (hw_decode_active) {
-                std::cerr << "[stream_texture] HW decode: D3D11VA (Windows GPU)" << std::endl;
-              } else {
-                std::cerr << "[stream_texture] HW decode: unavailable, falling back to software"
-                          << std::endl;
-              }
+            if (codec_opened && !hw_decode_active) {
+              std::cerr << "[stream_texture] HW decode: unavailable, falling back to software"
+                        << std::endl;
             }
 #else
             if (codec_ctx && avcodec_parameters_to_context(codec_ctx, codecpar) >= 0) {
+              codec_ctx->flags |= AV_CODEC_FLAG_LOW_DELAY;
+              codec_ctx->flags2 |= AV_CODEC_FLAG2_FAST;
               codec_opened = (avcodec_open2(codec_ctx, codec, nullptr) == 0);
             }
             if (codec_opened) {
@@ -304,8 +316,6 @@ void StreamTextureWindows::WorkerLoop() {
             }
 #endif
             if (codec_opened) {
-              codec_ctx->flags |= AV_CODEC_FLAG_LOW_DELAY;
-              codec_ctx->flags2 |= AV_CODEC_FLAG2_FAST;
               SwsContext* sws_ctx = nullptr;
               int last_src_w = 0;
               int last_src_h = 0;
@@ -315,6 +325,7 @@ void StreamTextureWindows::WorkerLoop() {
               AVFrame* frame = av_frame_alloc();
 #ifdef HAVE_D3D11VA
               AVFrame* sw_frame = av_frame_alloc();
+              bool hw_status_logged = !hw_decode_active;
 #endif
 
               while (is_running_ && !is_stopped_) {
@@ -326,6 +337,16 @@ void StreamTextureWindows::WorkerLoop() {
                     while (avcodec_receive_frame(codec_ctx, frame) == 0) {
                       AVFrame* active_frame = frame;
 #ifdef HAVE_D3D11VA
+                      if (!hw_status_logged) {
+                        hw_status_logged = true;
+                        if (frame->format == AV_PIX_FMT_D3D11) {
+                          std::cerr << "[stream_texture] HW decode: D3D11VA (Windows GPU)"
+                                    << std::endl;
+                        } else {
+                          std::cerr << "[stream_texture] HW decode: unavailable, falling back to software"
+                                    << std::endl;
+                        }
+                      }
                       if (frame->format == AV_PIX_FMT_D3D11) {
                         if (!sw_frame) {
                           sw_frame = av_frame_alloc();
@@ -360,13 +381,17 @@ void StreamTextureWindows::WorkerLoop() {
                               SWS_FAST_BILINEAR, nullptr, nullptr, nullptr);
                         }
                         if (sws_ctx) {
-                          std::lock_guard<std::mutex> lock(mutex_);
+                          // Convert into worker_buffer_ outside mutex_ so CopyPixelBuffer
+                          // is never stalled during color conversion.
                           uint8_t* dst_data[4] = {worker_buffer_.data(), nullptr, nullptr, nullptr};
                           int dst_linesize[4] = {static_cast<int>(width_ * 4), 0, 0, 0};
                           sws_scale(sws_ctx, active_frame->data, active_frame->linesize, 0,
                                     fh, dst_data, dst_linesize);
-                          std::swap(ready_buffer_, worker_buffer_);
-                          has_new_frame_ = true;
+                          {
+                            std::lock_guard<std::mutex> lock(mutex_);
+                            std::swap(ready_buffer_, worker_buffer_);
+                            has_new_frame_ = true;
+                          }
                         }
                         if (registrar_ && texture_id_ >= 0 && !is_stopped_.load()) {
                           registrar_->MarkTextureFrameAvailable(texture_id_);

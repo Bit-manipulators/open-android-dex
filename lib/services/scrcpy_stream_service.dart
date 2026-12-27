@@ -137,6 +137,8 @@ class ScrcpyStreamService {
   int? customWidth;
   int? customHeight;
   int? customDpi;
+  /// Caps the encoded video stream resolution for lower latency (default 1280).
+  /// Set to 0 to disable downscaling and stream at the full virtual display size.
   int maxSize = 1280;
   int maxFps = 60;
 
@@ -243,15 +245,16 @@ class ScrcpyStreamService {
           );
           session.isRunning = false;
           _activeSessions.remove(windowId);
+          cleanupPipe(windowId, session.pipePath);
           return null;
         }
 
         // Wait for scrcpy to report the virtual display ID.
         // Without it, input events would go to Display 0 (phone) instead of the virtual display.
-        final displayIdTimeout = await Future.any([
+        await Future.any([
           Future.doWhile(() async {
             await Future.delayed(const Duration(milliseconds: 100));
-            return session!.displayId == null;
+            return session.displayId == null;
           }).timeout(const Duration(seconds: 3), onTimeout: () => false),
           Future.delayed(const Duration(seconds: 3), () => true),
         ]);
@@ -262,9 +265,10 @@ class ScrcpyStreamService {
           );
           session.isRunning = false;
           try {
-            session.process!.kill();
+            await PlatformAdapter.killProcess(session.process!);
           } catch (_) {}
           _activeSessions.remove(windowId);
+          cleanupPipe(windowId, session.pipePath);
           return null;
         }
       }
@@ -517,6 +521,8 @@ class ScrcpyStreamService {
       await stopSession(id);
       cleanupPipe(id);
     }
+    // Recovery cleanup for global policy_control only (permitted by RULES.md).
+    // No settings put, wm size, or wm density commands are run.
     if (serial != null) {
       try {
         await Process.run(PlatformAdapter.adbExecutable, [
