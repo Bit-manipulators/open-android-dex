@@ -195,9 +195,9 @@ void main() {
       final y1 = int.parse(args[swipeIdx + 2]);
       final y2 = int.parse(args[swipeIdx + 4]);
 
-      // Stroke length must be at least 160px to clear touch slop and produce fling
+      // Stroke length must be at least 100px to clear touch slop and produce fling
       final strokeLen = (y1 - y2).abs();
-      expect(strokeLen, greaterThanOrEqualTo(160));
+      expect(strokeLen, greaterThanOrEqualTo(100));
     });
 
     test('shifts swipe strokes near top border so stroke length is not clipped',

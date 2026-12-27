@@ -5,6 +5,10 @@ extern "C" {
 #include <libavformat/avformat.h>
 #include <libswscale/swscale.h>
 #include <libavutil/imgutils.h>
+#ifdef HAVE_VAAPI
+#include <libavutil/hwcontext.h>
+#include <libavutil/pixdesc.h>
+#endif
 }
 
 #include <cinttypes>
@@ -170,6 +174,40 @@ static int stream_texture_interrupt_cb(void* opaque) {
   return 0;
 }
 
+#ifdef HAVE_VAAPI
+static enum AVPixelFormat get_vaapi_format(AVCodecContext* ctx,
+                                           const enum AVPixelFormat* pix_fmts) {
+  (void)ctx;
+  for (const enum AVPixelFormat* p = pix_fmts; *p != AV_PIX_FMT_NONE; p++) {
+    if (*p == AV_PIX_FMT_VAAPI) {
+      return *p;
+    }
+  }
+  g_printerr("[stream_texture] HW decode: VA-API format not offered, falling back to software\n");
+  for (const enum AVPixelFormat* p = pix_fmts; *p != AV_PIX_FMT_NONE; p++) {
+    const AVPixFmtDescriptor* desc = av_pix_fmt_desc_get(*p);
+    if (desc && !(desc->flags & AV_PIX_FMT_FLAG_HWACCEL)) {
+      return *p;
+    }
+  }
+  return AV_PIX_FMT_NONE;
+}
+
+static bool decoder_supports_vaapi(const AVCodec* decoder) {
+  for (int i = 0;; i++) {
+    const AVCodecHWConfig* config = avcodec_get_hw_config(decoder, i);
+    if (!config) {
+      break;
+    }
+    if ((config->methods & AV_CODEC_HW_CONFIG_METHOD_HW_DEVICE_CTX) &&
+        config->device_type == AV_HWDEVICE_TYPE_VAAPI) {
+      return true;
+    }
+  }
+  return false;
+}
+#endif
+
 static gpointer stream_texture_worker(gpointer data) {
   StreamTexture* self = STREAM_TEXTURE(data);
 
@@ -267,20 +305,82 @@ static gpointer stream_texture_worker(gpointer data) {
   }
 
   AVCodecContext* codec_ctx = avcodec_alloc_context3(decoder);
-  if (!codec_ctx ||
-      avcodec_parameters_to_context(codec_ctx, codecpar) < 0 ||
-      avcodec_open2(codec_ctx, decoder, nullptr) < 0) {
-    g_printerr("[stream_texture_worker] CODEC OPEN FAILED! Exiting.\n");
+  if (!codec_ctx || avcodec_parameters_to_context(codec_ctx, codecpar) < 0) {
+    g_printerr("[stream_texture_worker] CODEC CONTEXT INIT FAILED! Exiting.\n");
     if (codec_ctx) avcodec_free_context(&codec_ctx);
     avformat_close_input(&fmt_ctx);
     return nullptr;
   }
 
+#ifdef HAVE_VAAPI
+  AVBufferRef* hw_device_ctx = nullptr;
+  bool hw_decode_active = false;
+  if (decoder_supports_vaapi(decoder)) {
+    int hw_err = av_hwdevice_ctx_create(&hw_device_ctx, AV_HWDEVICE_TYPE_VAAPI,
+                                        nullptr, nullptr, 0);
+    if (hw_err == 0 && hw_device_ctx != nullptr) {
+      codec_ctx->hw_device_ctx = av_buffer_ref(hw_device_ctx);
+      if (codec_ctx->hw_device_ctx != nullptr) {
+        codec_ctx->get_format = get_vaapi_format;
+        hw_decode_active = true;
+      } else {
+        av_buffer_unref(&hw_device_ctx);
+      }
+    } else {
+      g_printerr("[stream_texture] VA-API device creation failed (err=%d)\n", hw_err);
+    }
+  }
+
+  int open_codec_res = avcodec_open2(codec_ctx, decoder, nullptr);
+  if (open_codec_res < 0 && hw_decode_active) {
+    g_printerr("[stream_texture] avcodec_open2 failed with VA-API (err=%d), retrying software\n",
+               open_codec_res);
+    avcodec_free_context(&codec_ctx);
+    av_buffer_unref(&hw_device_ctx);
+    hw_decode_active = false;
+
+    codec_ctx = avcodec_alloc_context3(decoder);
+    if (!codec_ctx || avcodec_parameters_to_context(codec_ctx, codecpar) < 0) {
+      g_printerr("[stream_texture_worker] CODEC CONTEXT RE-INIT FAILED! Exiting.\n");
+      if (codec_ctx) avcodec_free_context(&codec_ctx);
+      avformat_close_input(&fmt_ctx);
+      return nullptr;
+    }
+    open_codec_res = avcodec_open2(codec_ctx, decoder, nullptr);
+  }
+
+  if (open_codec_res < 0) {
+    g_printerr("[stream_texture_worker] CODEC OPEN FAILED (err=%d)! Exiting.\n", open_codec_res);
+    avcodec_free_context(&codec_ctx);
+    if (hw_device_ctx) av_buffer_unref(&hw_device_ctx);
+    avformat_close_input(&fmt_ctx);
+    return nullptr;
+  }
+
+  if (hw_decode_active) {
+    g_printerr("[stream_texture] HW decode: VA-API (Intel/AMD GPU)\n");
+  } else {
+    g_printerr("[stream_texture] HW decode: unavailable, falling back to software\n");
+  }
+#else
+  if (avcodec_open2(codec_ctx, decoder, nullptr) < 0) {
+    g_printerr("[stream_texture_worker] CODEC OPEN FAILED! Exiting.\n");
+    avcodec_free_context(&codec_ctx);
+    avformat_close_input(&fmt_ctx);
+    return nullptr;
+  }
+  g_printerr("[stream_texture] HW decode: unavailable, falling back to software\n");
+#endif
+
   g_printerr("[stream_texture_worker] Decoder successfully initialized! Starting frame loop...\n");
 
   AVFrame* frame = av_frame_alloc();
+#ifdef HAVE_VAAPI
+  AVFrame* sw_frame = av_frame_alloc();
+#endif
   AVPacket* pkt = av_packet_alloc();
   SwsContext* sws_ctx = nullptr;
+  AVPixelFormat last_pix_fmt = AV_PIX_FMT_NONE;
 
   while (self->is_running) {
     int read_res = av_read_frame(fmt_ctx, pkt);
@@ -303,8 +403,31 @@ static gpointer stream_texture_worker(gpointer data) {
       if (send_res == 0) {
         int recv_res = avcodec_receive_frame(codec_ctx, frame);
         while (recv_res == 0) {
-          int frame_w = frame->width;
-          int frame_h = frame->height;
+          AVFrame* active_frame = frame;
+#ifdef HAVE_VAAPI
+          if (frame->format == AV_PIX_FMT_VAAPI) {
+            if (!sw_frame) {
+              sw_frame = av_frame_alloc();
+            }
+            if (!sw_frame) {
+              recv_res = avcodec_receive_frame(codec_ctx, frame);
+              continue;
+            }
+            av_frame_unref(sw_frame);
+            int xfer_res = av_hwframe_transfer_data(sw_frame, frame, 0);
+            if (xfer_res < 0) {
+              g_printerr("[stream_texture] av_hwframe_transfer_data failed: %d\n", xfer_res);
+              recv_res = avcodec_receive_frame(codec_ctx, frame);
+              continue;
+            }
+            sw_frame->width = frame->width;
+            sw_frame->height = frame->height;
+            active_frame = sw_frame;
+          }
+#endif
+          int frame_w = active_frame->width;
+          int frame_h = active_frame->height;
+          AVPixelFormat frame_fmt = static_cast<AVPixelFormat>(active_frame->format);
 
           if (frame_w > 0 && frame_h > 0) {
             // Allocate generous headroom to prevent frequent reallocations during resizing
@@ -327,12 +450,14 @@ static gpointer stream_texture_worker(gpointer data) {
               self->buffer_capacity = req_size;
             }
 
-            if (self->width != (uint32_t)frame_w || self->height != (uint32_t)frame_h || sws_ctx == nullptr) {
+            if (self->width != (uint32_t)frame_w || self->height != (uint32_t)frame_h ||
+                last_pix_fmt != frame_fmt || sws_ctx == nullptr) {
               self->width = (uint32_t)frame_w;
               self->height = (uint32_t)frame_h;
+              last_pix_fmt = frame_fmt;
               if (sws_ctx) sws_freeContext(sws_ctx);
               sws_ctx = sws_getContext(
-                  frame_w, frame_h, (AVPixelFormat)frame->format,
+                  frame_w, frame_h, frame_fmt,
                   frame_w, frame_h, AV_PIX_FMT_RGBA,
                   SWS_FAST_BILINEAR, nullptr, nullptr, nullptr);
             }
@@ -342,7 +467,7 @@ static gpointer stream_texture_worker(gpointer data) {
               uint8_t* dest_slices[4] = {self->worker_buffer, nullptr, nullptr, nullptr};
               int dest_strides[4] = {frame_w * 4, 0, 0, 0};
 
-              sws_scale(sws_ctx, frame->data, frame->linesize, 0, frame_h, dest_slices, dest_strides);
+              sws_scale(sws_ctx, active_frame->data, active_frame->linesize, 0, frame_h, dest_slices, dest_strides);
 
               gboolean schedule_notif = FALSE;
               g_mutex_lock(&self->mutex);
@@ -375,8 +500,14 @@ static gpointer stream_texture_worker(gpointer data) {
 
   if (sws_ctx) sws_freeContext(sws_ctx);
   if (pkt) av_packet_free(&pkt);
+#ifdef HAVE_VAAPI
+  if (sw_frame) av_frame_free(&sw_frame);
+#endif
   if (frame) av_frame_free(&frame);
   if (codec_ctx) avcodec_free_context(&codec_ctx);
+#ifdef HAVE_VAAPI
+  if (hw_device_ctx) av_buffer_unref(&hw_device_ctx);
+#endif
   avformat_close_input(&fmt_ctx);
 
   return nullptr;
