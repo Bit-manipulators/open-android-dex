@@ -1,12 +1,16 @@
 import 'package:flutter/gestures.dart';
 import 'package:flutter/material.dart';
 import 'services/adb_service.dart';
+import 'services/log_service.dart';
 import 'views/dex_desktop_screen.dart';
 
-void main(List<String> args) {
+Future<void> main(List<String> args) async {
   WidgetsFlutterBinding.ensureInitialized();
+  await LogService().init();
+  LogService().i('main', 'Open Android DeX starting');
   if (args.contains('--demo') || args.contains('--mock')) {
     AdbService().enableDemoMode();
+    LogService().i('main', 'Demo mode enabled');
   }
   runApp(const OpenAndroidDexApp());
 }

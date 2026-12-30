@@ -15,9 +15,46 @@ extern "C" {
 #include <libavformat/avformat.h>
 #include <libavutil/imgutils.h>
 #include <libswscale/swscale.h>
+#ifdef HAVE_D3D11VA
+#include <libavutil/hwcontext.h>
+#include <libavutil/pixdesc.h>
+#endif
 }
 #ifdef _MSC_VER
 #pragma warning(pop)
+#endif
+#ifdef HAVE_D3D11VA
+static enum AVPixelFormat GetD3D11Format(AVCodecContext* /*ctx*/,
+                                         const enum AVPixelFormat* pix_fmts) {
+  for (const enum AVPixelFormat* p = pix_fmts; *p != AV_PIX_FMT_NONE; p++) {
+    if (*p == AV_PIX_FMT_D3D11) {
+      return *p;
+    }
+  }
+  std::cerr << "[stream_texture] HW decode: D3D11VA format not offered, falling back to software"
+            << std::endl;
+  for (const enum AVPixelFormat* p = pix_fmts; *p != AV_PIX_FMT_NONE; p++) {
+    const AVPixFmtDescriptor* desc = av_pix_fmt_desc_get(*p);
+    if (desc && !(desc->flags & AV_PIX_FMT_FLAG_HWACCEL)) {
+      return *p;
+    }
+  }
+  return AV_PIX_FMT_NONE;
+}
+
+static bool DecoderSupportsD3D11VA(const AVCodec* decoder) {
+  for (int i = 0;; i++) {
+    const AVCodecHWConfig* config = avcodec_get_hw_config(decoder, i);
+    if (!config) {
+      break;
+    }
+    if ((config->methods & AV_CODEC_HW_CONFIG_METHOD_HW_DEVICE_CTX) &&
+        config->device_type == AV_HWDEVICE_TYPE_D3D11VA) {
+      return true;
+    }
+  }
+  return false;
+}
 #endif
 #endif
 
@@ -126,6 +163,14 @@ void StreamTextureWindows::WorkerLoop() {
         5000,
         nullptr);
     pipe_handle_.store(h);
+    // Guard against Stop() racing with CreateNamedPipeA before the handle was stored.
+    if (!is_running_.load() || is_stopped_.load()) {
+      HANDLE old = pipe_handle_.exchange(INVALID_HANDLE_VALUE);
+      if (old != INVALID_HANDLE_VALUE) {
+        CloseHandle(old);
+      }
+      return;
+    }
   }
 
 #ifdef HAVE_FFMPEG
@@ -209,12 +254,68 @@ void StreamTextureWindows::WorkerLoop() {
           const AVCodec* codec = avcodec_find_decoder(
               format_ctx->streams[video_stream_idx]->codecpar->codec_id);
           if (codec) {
+            AVCodecParameters* codecpar = format_ctx->streams[video_stream_idx]->codecpar;
             AVCodecContext* codec_ctx = avcodec_alloc_context3(codec);
-            avcodec_parameters_to_context(
-                codec_ctx, format_ctx->streams[video_stream_idx]->codecpar);
-            if (avcodec_open2(codec_ctx, codec, nullptr) == 0) {
+            bool codec_opened = false;
+#ifdef HAVE_D3D11VA
+            AVBufferRef* hw_device_ctx = nullptr;
+            bool hw_decode_active = false;
+            if (codec_ctx && avcodec_parameters_to_context(codec_ctx, codecpar) >= 0) {
+              // Apply low-delay flags before avcodec_open2 so decoders honor them during init.
               codec_ctx->flags |= AV_CODEC_FLAG_LOW_DELAY;
               codec_ctx->flags2 |= AV_CODEC_FLAG2_FAST;
+
+              if (DecoderSupportsD3D11VA(codec)) {
+                int hw_err = av_hwdevice_ctx_create(&hw_device_ctx, AV_HWDEVICE_TYPE_D3D11VA,
+                                                    nullptr, nullptr, 0);
+                if (hw_err == 0 && hw_device_ctx != nullptr) {
+                  codec_ctx->hw_device_ctx = av_buffer_ref(hw_device_ctx);
+                  if (codec_ctx->hw_device_ctx != nullptr) {
+                    codec_ctx->get_format = GetD3D11Format;
+                    hw_decode_active = true;
+                  } else {
+                    av_buffer_unref(&hw_device_ctx);
+                  }
+                } else {
+                  std::cerr << "[stream_texture] D3D11VA device creation failed (err="
+                            << hw_err << ")" << std::endl;
+                }
+              }
+
+              int open_res = avcodec_open2(codec_ctx, codec, nullptr);
+              if (open_res < 0 && hw_decode_active) {
+                std::cerr << "[stream_texture] avcodec_open2 failed with D3D11VA (err="
+                          << open_res << "), retrying software" << std::endl;
+                avcodec_free_context(&codec_ctx);
+                av_buffer_unref(&hw_device_ctx);
+                hw_decode_active = false;
+
+                codec_ctx = avcodec_alloc_context3(codec);
+                if (codec_ctx && avcodec_parameters_to_context(codec_ctx, codecpar) >= 0) {
+                  codec_ctx->flags |= AV_CODEC_FLAG_LOW_DELAY;
+                  codec_ctx->flags2 |= AV_CODEC_FLAG2_FAST;
+                  open_res = avcodec_open2(codec_ctx, codec, nullptr);
+                }
+              }
+              codec_opened = (open_res == 0);
+            }
+
+            if (codec_opened && !hw_decode_active) {
+              std::cerr << "[stream_texture] HW decode: unavailable, falling back to software"
+                        << std::endl;
+            }
+#else
+            if (codec_ctx && avcodec_parameters_to_context(codec_ctx, codecpar) >= 0) {
+              codec_ctx->flags |= AV_CODEC_FLAG_LOW_DELAY;
+              codec_ctx->flags2 |= AV_CODEC_FLAG2_FAST;
+              codec_opened = (avcodec_open2(codec_ctx, codec, nullptr) == 0);
+            }
+            if (codec_opened) {
+              std::cerr << "[stream_texture] HW decode: unavailable, falling back to software"
+                        << std::endl;
+            }
+#endif
+            if (codec_opened) {
               SwsContext* sws_ctx = nullptr;
               int last_src_w = 0;
               int last_src_h = 0;
@@ -222,6 +323,10 @@ void StreamTextureWindows::WorkerLoop() {
 
               AVPacket* packet = av_packet_alloc();
               AVFrame* frame = av_frame_alloc();
+#ifdef HAVE_D3D11VA
+              AVFrame* sw_frame = av_frame_alloc();
+              bool hw_status_logged = !hw_decode_active;
+#endif
 
               while (is_running_ && !is_stopped_) {
                 if (av_read_frame(format_ctx, packet) < 0) {
@@ -230,28 +335,63 @@ void StreamTextureWindows::WorkerLoop() {
                 if (packet->stream_index == video_stream_idx) {
                   if (avcodec_send_packet(codec_ctx, packet) == 0) {
                     while (avcodec_receive_frame(codec_ctx, frame) == 0) {
-                      int fw = frame->width;
-                      int fh = frame->height;
+                      AVFrame* active_frame = frame;
+#ifdef HAVE_D3D11VA
+                      if (!hw_status_logged) {
+                        hw_status_logged = true;
+                        if (frame->format == AV_PIX_FMT_D3D11) {
+                          std::cerr << "[stream_texture] HW decode: D3D11VA (Windows GPU)"
+                                    << std::endl;
+                        } else {
+                          std::cerr << "[stream_texture] HW decode: unavailable, falling back to software"
+                                    << std::endl;
+                        }
+                      }
+                      if (frame->format == AV_PIX_FMT_D3D11) {
+                        if (!sw_frame) {
+                          sw_frame = av_frame_alloc();
+                        }
+                        if (!sw_frame) {
+                          continue;
+                        }
+                        av_frame_unref(sw_frame);
+                        int xfer_res = av_hwframe_transfer_data(sw_frame, frame, 0);
+                        if (xfer_res < 0) {
+                          std::cerr << "[stream_texture] av_hwframe_transfer_data failed: "
+                                    << xfer_res << std::endl;
+                          continue;
+                        }
+                        sw_frame->width = frame->width;
+                        sw_frame->height = frame->height;
+                        active_frame = sw_frame;
+                      }
+#endif
+                      int fw = active_frame->width;
+                      int fh = active_frame->height;
                       if (fw > 0 && fh > 0) {
                         if (!sws_ctx || last_src_w != fw || last_src_h != fh ||
-                            last_src_fmt != frame->format) {
+                            last_src_fmt != active_frame->format) {
                           if (sws_ctx) sws_freeContext(sws_ctx);
                           last_src_w = fw;
                           last_src_h = fh;
-                          last_src_fmt = frame->format;
+                          last_src_fmt = active_frame->format;
                           sws_ctx = sws_getContext(
-                              fw, fh, static_cast<AVPixelFormat>(frame->format),
+                              fw, fh, static_cast<AVPixelFormat>(active_frame->format),
                               width_, height_, AV_PIX_FMT_RGBA,
                               SWS_FAST_BILINEAR, nullptr, nullptr, nullptr);
                         }
                         if (sws_ctx) {
-                          std::lock_guard<std::mutex> lock(mutex_);
+                          // Convert into worker_buffer_ outside mutex_ so CopyPixelBuffer
+                          // is never stalled during color conversion.
                           uint8_t* dst_data[4] = {worker_buffer_.data(), nullptr, nullptr, nullptr};
                           int dst_linesize[4] = {static_cast<int>(width_ * 4), 0, 0, 0};
-                          sws_scale(sws_ctx, frame->data, frame->linesize, 0,
+                          sws_scale(sws_ctx, active_frame->data, active_frame->linesize, 0,
                                     fh, dst_data, dst_linesize);
-                          std::swap(ready_buffer_, worker_buffer_);
-                          has_new_frame_ = true;
+                          {
+                            std::lock_guard<std::mutex> lock(mutex_);
+                            std::swap(ready_buffer_, worker_buffer_);
+                            has_new_frame_ = true;
+                          }
                         }
                         if (registrar_ && texture_id_ >= 0 && !is_stopped_.load()) {
                           registrar_->MarkTextureFrameAvailable(texture_id_);
@@ -263,11 +403,17 @@ void StreamTextureWindows::WorkerLoop() {
                 av_packet_unref(packet);
               }
 
+#ifdef HAVE_D3D11VA
+              if (sw_frame) av_frame_free(&sw_frame);
+#endif
               if (frame) av_frame_free(&frame);
               if (packet) av_packet_free(&packet);
               if (sws_ctx) sws_freeContext(sws_ctx);
             }
             if (codec_ctx) avcodec_free_context(&codec_ctx);
+#ifdef HAVE_D3D11VA
+            if (hw_device_ctx) av_buffer_unref(&hw_device_ctx);
+#endif
           }
         }
       }

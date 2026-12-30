@@ -5,6 +5,10 @@ extern "C" {
 #include <libavformat/avformat.h>
 #include <libswscale/swscale.h>
 #include <libavutil/imgutils.h>
+#ifdef HAVE_VAAPI
+#include <libavutil/hwcontext.h>
+#include <libavutil/pixdesc.h>
+#endif
 }
 
 #include <cinttypes>
@@ -31,16 +35,20 @@ struct _StreamTexture {
   // - render_buffer: safely owned by Flutter engine render thread during copy_pixels
   // - ready_buffer: latest complete frame waiting for next copy_pixels tick
   // - worker_buffer: actively written to by FFmpeg sws_scale in background thread
+  // - retired_buffers: old render_buffer pointers replaced on resize; freed safely
+  //   once Flutter has moved on to a newer buffer (or in dispose).
   uint8_t* render_buffer;
   uint8_t* ready_buffer;
   uint8_t* worker_buffer;
+  GPtrArray* retired_buffers;
+  GPtrArray* pending_free_buffers;
   size_t buffer_capacity;
   gboolean has_new_frame;
   gboolean notification_pending;
   GMutex mutex;
 
   GThread* worker_thread;
-  gboolean is_running;
+  gint is_running;
 };
 
 G_DEFINE_TYPE(StreamTexture, stream_texture, fl_pixel_buffer_texture_get_type())
@@ -61,7 +69,7 @@ static gboolean on_frame_available_idle(gpointer user_data) {
     if (notif->stream) {
       g_mutex_lock(&notif->stream->mutex);
       notif->stream->notification_pending = FALSE;
-      should_notify = notif->stream->is_running;
+      should_notify = g_atomic_int_get(&notif->stream->is_running);
       g_mutex_unlock(&notif->stream->mutex);
     }
     if (should_notify && notif->registrar && notif->texture) {
@@ -83,6 +91,22 @@ static gboolean stream_texture_copy_pixels(FlPixelBufferTexture* texture,
   StreamTexture* self = STREAM_TEXTURE(texture);
 
   g_mutex_lock(&self->mutex);
+  // Free buffers retired before the previous copy_pixels call (Flutter has already
+  // finished uploading the previous frame once it calls copy_pixels again).
+  if (self->pending_free_buffers && self->pending_free_buffers->len > 0) {
+    for (guint i = 0; i < self->pending_free_buffers->len; i++) {
+      g_free(g_ptr_array_index(self->pending_free_buffers, i));
+    }
+    g_ptr_array_set_size(self->pending_free_buffers, 0);
+  }
+  if (self->retired_buffers && self->retired_buffers->len > 0) {
+    for (guint i = 0; i < self->retired_buffers->len; i++) {
+      g_ptr_array_add(self->pending_free_buffers,
+                      g_ptr_array_index(self->retired_buffers, i));
+    }
+    g_ptr_array_set_size(self->retired_buffers, 0);
+  }
+
   // Atomic buffer exchange: present the newest completed ready_buffer
   if (self->has_new_frame && self->ready_buffer != nullptr) {
     std::swap(self->render_buffer, self->ready_buffer);
@@ -124,6 +148,20 @@ static void stream_texture_dispose(GObject* object) {
     g_free(self->worker_buffer);
     self->worker_buffer = nullptr;
   }
+  if (self->retired_buffers) {
+    for (guint i = 0; i < self->retired_buffers->len; i++) {
+      g_free(g_ptr_array_index(self->retired_buffers, i));
+    }
+    g_ptr_array_free(self->retired_buffers, TRUE);
+    self->retired_buffers = nullptr;
+  }
+  if (self->pending_free_buffers) {
+    for (guint i = 0; i < self->pending_free_buffers->len; i++) {
+      g_free(g_ptr_array_index(self->pending_free_buffers, i));
+    }
+    g_ptr_array_free(self->pending_free_buffers, TRUE);
+    self->pending_free_buffers = nullptr;
+  }
   if (self->source_path) {
     g_free(self->source_path);
     self->source_path = nullptr;
@@ -152,23 +190,59 @@ static void stream_texture_init(StreamTexture* self) {
   self->render_buffer = nullptr;
   self->ready_buffer = nullptr;
   self->worker_buffer = nullptr;
+  self->retired_buffers = g_ptr_array_new();
+  self->pending_free_buffers = g_ptr_array_new();
   self->buffer_capacity = 0;
   self->width = 0;
   self->height = 0;
   self->has_new_frame = FALSE;
   self->notification_pending = FALSE;
   self->worker_thread = nullptr;
-  self->is_running = FALSE;
+  g_atomic_int_set(&self->is_running, FALSE);
   g_mutex_init(&self->mutex);
 }
 
 static int stream_texture_interrupt_cb(void* opaque) {
   StreamTexture* self = (StreamTexture*)opaque;
-  if (!self || !self->is_running) {
+  if (!self || !g_atomic_int_get(&self->is_running)) {
     return 1; // Immediately interrupt any blocking FFmpeg I/O call
   }
   return 0;
 }
+
+#ifdef HAVE_VAAPI
+static enum AVPixelFormat get_vaapi_format(AVCodecContext* ctx,
+                                           const enum AVPixelFormat* pix_fmts) {
+  (void)ctx;
+  for (const enum AVPixelFormat* p = pix_fmts; *p != AV_PIX_FMT_NONE; p++) {
+    if (*p == AV_PIX_FMT_VAAPI) {
+      return *p;
+    }
+  }
+  g_printerr("[stream_texture] HW decode: VA-API format not offered, falling back to software\n");
+  for (const enum AVPixelFormat* p = pix_fmts; *p != AV_PIX_FMT_NONE; p++) {
+    const AVPixFmtDescriptor* desc = av_pix_fmt_desc_get(*p);
+    if (desc && !(desc->flags & AV_PIX_FMT_FLAG_HWACCEL)) {
+      return *p;
+    }
+  }
+  return AV_PIX_FMT_NONE;
+}
+
+static bool decoder_supports_vaapi(const AVCodec* decoder) {
+  for (int i = 0;; i++) {
+    const AVCodecHWConfig* config = avcodec_get_hw_config(decoder, i);
+    if (!config) {
+      break;
+    }
+    if ((config->methods & AV_CODEC_HW_CONFIG_METHOD_HW_DEVICE_CTX) &&
+        config->device_type == AV_HWDEVICE_TYPE_VAAPI) {
+      return true;
+    }
+  }
+  return false;
+}
+#endif
 
 static gpointer stream_texture_worker(gpointer data) {
   StreamTexture* self = STREAM_TEXTURE(data);
@@ -184,7 +258,7 @@ static gpointer stream_texture_worker(gpointer data) {
     fmt_ctx->interrupt_callback.opaque = self;
   }
 
-  while (self->is_running && retries < 300) {
+  while (g_atomic_int_get(&self->is_running) && retries < 300) {
     if (!fmt_ctx) {
       fmt_ctx = avformat_alloc_context();
       if (fmt_ctx) {
@@ -215,8 +289,9 @@ static gpointer stream_texture_worker(gpointer data) {
     g_usleep(50000); // 50ms wait
   }
 
-  if (!fmt_ctx || !self->is_running) {
-    g_printerr("[stream_texture_worker] EXITING: fmt_ctx=%p is_running=%d\n", fmt_ctx, self->is_running);
+  if (!fmt_ctx || !g_atomic_int_get(&self->is_running)) {
+    g_printerr("[stream_texture_worker] EXITING: fmt_ctx=%p is_running=%d\n",
+               fmt_ctx, g_atomic_int_get(&self->is_running));
     if (fmt_ctx) avformat_free_context(fmt_ctx);
     return nullptr;
   }
@@ -267,31 +342,92 @@ static gpointer stream_texture_worker(gpointer data) {
   }
 
   AVCodecContext* codec_ctx = avcodec_alloc_context3(decoder);
-  if (!codec_ctx ||
-      avcodec_parameters_to_context(codec_ctx, codecpar) < 0 ||
-      avcodec_open2(codec_ctx, decoder, nullptr) < 0) {
-    g_printerr("[stream_texture_worker] CODEC OPEN FAILED! Exiting.\n");
+  if (!codec_ctx || avcodec_parameters_to_context(codec_ctx, codecpar) < 0) {
+    g_printerr("[stream_texture_worker] CODEC CONTEXT INIT FAILED! Exiting.\n");
     if (codec_ctx) avcodec_free_context(&codec_ctx);
     avformat_close_input(&fmt_ctx);
     return nullptr;
   }
 
+#ifdef HAVE_VAAPI
+  AVBufferRef* hw_device_ctx = nullptr;
+  bool hw_decode_active = false;
+  if (decoder_supports_vaapi(decoder)) {
+    int hw_err = av_hwdevice_ctx_create(&hw_device_ctx, AV_HWDEVICE_TYPE_VAAPI,
+                                        nullptr, nullptr, 0);
+    if (hw_err == 0 && hw_device_ctx != nullptr) {
+      codec_ctx->hw_device_ctx = av_buffer_ref(hw_device_ctx);
+      if (codec_ctx->hw_device_ctx != nullptr) {
+        codec_ctx->get_format = get_vaapi_format;
+        hw_decode_active = true;
+      } else {
+        av_buffer_unref(&hw_device_ctx);
+      }
+    } else {
+      g_printerr("[stream_texture] VA-API device creation failed (err=%d)\n", hw_err);
+    }
+  }
+
+  int open_codec_res = avcodec_open2(codec_ctx, decoder, nullptr);
+  if (open_codec_res < 0 && hw_decode_active) {
+    g_printerr("[stream_texture] avcodec_open2 failed with VA-API (err=%d), retrying software\n",
+               open_codec_res);
+    avcodec_free_context(&codec_ctx);
+    av_buffer_unref(&hw_device_ctx);
+    hw_decode_active = false;
+
+    codec_ctx = avcodec_alloc_context3(decoder);
+    if (!codec_ctx || avcodec_parameters_to_context(codec_ctx, codecpar) < 0) {
+      g_printerr("[stream_texture_worker] CODEC CONTEXT RE-INIT FAILED! Exiting.\n");
+      if (codec_ctx) avcodec_free_context(&codec_ctx);
+      avformat_close_input(&fmt_ctx);
+      return nullptr;
+    }
+    open_codec_res = avcodec_open2(codec_ctx, decoder, nullptr);
+  }
+
+  if (open_codec_res < 0) {
+    g_printerr("[stream_texture_worker] CODEC OPEN FAILED (err=%d)! Exiting.\n", open_codec_res);
+    avcodec_free_context(&codec_ctx);
+    if (hw_device_ctx) av_buffer_unref(&hw_device_ctx);
+    avformat_close_input(&fmt_ctx);
+    return nullptr;
+  }
+
+  if (!hw_decode_active) {
+    g_printerr("[stream_texture] HW decode: unavailable, falling back to software\n");
+  }
+#else
+  if (avcodec_open2(codec_ctx, decoder, nullptr) < 0) {
+    g_printerr("[stream_texture_worker] CODEC OPEN FAILED! Exiting.\n");
+    avcodec_free_context(&codec_ctx);
+    avformat_close_input(&fmt_ctx);
+    return nullptr;
+  }
+  g_printerr("[stream_texture] HW decode: unavailable, falling back to software\n");
+#endif
+
   g_printerr("[stream_texture_worker] Decoder successfully initialized! Starting frame loop...\n");
 
   AVFrame* frame = av_frame_alloc();
+#ifdef HAVE_VAAPI
+  AVFrame* sw_frame = av_frame_alloc();
+  bool hw_status_logged = !hw_decode_active;
+#endif
   AVPacket* pkt = av_packet_alloc();
   SwsContext* sws_ctx = nullptr;
+  AVPixelFormat last_pix_fmt = AV_PIX_FMT_NONE;
+  int err_count = 0;
 
-  while (self->is_running) {
+  while (g_atomic_int_get(&self->is_running)) {
     int read_res = av_read_frame(fmt_ctx, pkt);
     if (read_res < 0) {
-      if (read_res == AVERROR_EOF || !self->is_running) {
+      if (read_res == AVERROR_EOF || !g_atomic_int_get(&self->is_running)) {
         g_printerr("[stream_texture_worker] av_read_frame returned EOF or stopped! (res=%d, is_running=%d)\n",
-                   read_res, self->is_running);
+                   read_res, g_atomic_int_get(&self->is_running));
         break;
       }
-      static int s_err_count = 0;
-      if (++s_err_count % 50 == 1) {
+      if (++err_count % 50 == 1) {
         g_printerr("[stream_texture_worker] av_read_frame temp error: %d\n", read_res);
       }
       g_usleep(10000);
@@ -303,8 +439,39 @@ static gpointer stream_texture_worker(gpointer data) {
       if (send_res == 0) {
         int recv_res = avcodec_receive_frame(codec_ctx, frame);
         while (recv_res == 0) {
-          int frame_w = frame->width;
-          int frame_h = frame->height;
+          AVFrame* active_frame = frame;
+#ifdef HAVE_VAAPI
+          if (!hw_status_logged) {
+            hw_status_logged = true;
+            if (frame->format == AV_PIX_FMT_VAAPI) {
+              g_printerr("[stream_texture] HW decode: VA-API (Intel/AMD GPU)\n");
+            } else {
+              g_printerr("[stream_texture] HW decode: unavailable, falling back to software\n");
+            }
+          }
+          if (frame->format == AV_PIX_FMT_VAAPI) {
+            if (!sw_frame) {
+              sw_frame = av_frame_alloc();
+            }
+            if (!sw_frame) {
+              recv_res = avcodec_receive_frame(codec_ctx, frame);
+              continue;
+            }
+            av_frame_unref(sw_frame);
+            int xfer_res = av_hwframe_transfer_data(sw_frame, frame, 0);
+            if (xfer_res < 0) {
+              g_printerr("[stream_texture] av_hwframe_transfer_data failed: %d\n", xfer_res);
+              recv_res = avcodec_receive_frame(codec_ctx, frame);
+              continue;
+            }
+            sw_frame->width = frame->width;
+            sw_frame->height = frame->height;
+            active_frame = sw_frame;
+          }
+#endif
+          int frame_w = active_frame->width;
+          int frame_h = active_frame->height;
+          AVPixelFormat frame_fmt = static_cast<AVPixelFormat>(active_frame->format);
 
           if (frame_w > 0 && frame_h > 0) {
             // Allocate generous headroom to prevent frequent reallocations during resizing
@@ -319,7 +486,15 @@ static gpointer stream_texture_worker(gpointer data) {
 
               if (self->worker_buffer) g_free(self->worker_buffer);
               if (self->ready_buffer) g_free(self->ready_buffer);
-              if (self->render_buffer) g_free(self->render_buffer);
+              // Defer freeing render_buffer because Flutter's raster thread may still
+              // be reading the pointer returned by the previous copy_pixels call.
+              if (self->render_buffer) {
+                if (self->retired_buffers) {
+                  g_ptr_array_add(self->retired_buffers, self->render_buffer);
+                } else {
+                  g_free(self->render_buffer);
+                }
+              }
 
               self->worker_buffer = new_worker;
               self->ready_buffer = new_ready;
@@ -327,12 +502,14 @@ static gpointer stream_texture_worker(gpointer data) {
               self->buffer_capacity = req_size;
             }
 
-            if (self->width != (uint32_t)frame_w || self->height != (uint32_t)frame_h || sws_ctx == nullptr) {
+            if (self->width != (uint32_t)frame_w || self->height != (uint32_t)frame_h ||
+                last_pix_fmt != frame_fmt || sws_ctx == nullptr) {
               self->width = (uint32_t)frame_w;
               self->height = (uint32_t)frame_h;
+              last_pix_fmt = frame_fmt;
               if (sws_ctx) sws_freeContext(sws_ctx);
               sws_ctx = sws_getContext(
-                  frame_w, frame_h, (AVPixelFormat)frame->format,
+                  frame_w, frame_h, frame_fmt,
                   frame_w, frame_h, AV_PIX_FMT_RGBA,
                   SWS_FAST_BILINEAR, nullptr, nullptr, nullptr);
             }
@@ -342,7 +519,7 @@ static gpointer stream_texture_worker(gpointer data) {
               uint8_t* dest_slices[4] = {self->worker_buffer, nullptr, nullptr, nullptr};
               int dest_strides[4] = {frame_w * 4, 0, 0, 0};
 
-              sws_scale(sws_ctx, frame->data, frame->linesize, 0, frame_h, dest_slices, dest_strides);
+              sws_scale(sws_ctx, active_frame->data, active_frame->linesize, 0, frame_h, dest_slices, dest_strides);
 
               gboolean schedule_notif = FALSE;
               g_mutex_lock(&self->mutex);
@@ -351,7 +528,7 @@ static gpointer stream_texture_worker(gpointer data) {
               std::swap(self->ready_buffer, self->worker_buffer);
               self->has_new_frame = TRUE;
 
-              if (!self->notification_pending && self->is_running && self->registrar) {
+              if (!self->notification_pending && g_atomic_int_get(&self->is_running) && self->registrar) {
                 self->notification_pending = TRUE;
                 schedule_notif = TRUE;
               }
@@ -375,8 +552,14 @@ static gpointer stream_texture_worker(gpointer data) {
 
   if (sws_ctx) sws_freeContext(sws_ctx);
   if (pkt) av_packet_free(&pkt);
+#ifdef HAVE_VAAPI
+  if (sw_frame) av_frame_free(&sw_frame);
+#endif
   if (frame) av_frame_free(&frame);
   if (codec_ctx) avcodec_free_context(&codec_ctx);
+#ifdef HAVE_VAAPI
+  if (hw_device_ctx) av_buffer_unref(&hw_device_ctx);
+#endif
   avformat_close_input(&fmt_ctx);
 
   return nullptr;
@@ -388,7 +571,7 @@ StreamTexture* stream_texture_new(FlTextureRegistrar* registrar, const gchar* so
   self->source_path = g_strdup(source_path);
   self->width = (uint32_t)width;
   self->height = (uint32_t)height;
-  self->is_running = TRUE;
+  g_atomic_int_set(&self->is_running, TRUE);
   self->notification_pending = FALSE;
   self->has_new_frame = FALSE;
 
@@ -422,7 +605,7 @@ StreamTexture* stream_texture_new(FlTextureRegistrar* registrar, const gchar* so
 void stream_texture_stop(StreamTexture* self) {
   if (!self) return;
 
-  self->is_running = FALSE;
+  g_atomic_int_set(&self->is_running, FALSE);
   if (self->worker_thread) {
     // Poke the FIFO pipe with non-blocking write to immediately unblock any stuck av_read_frame()
     if (self->source_path) {

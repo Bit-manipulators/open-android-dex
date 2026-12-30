@@ -54,6 +54,7 @@ add_subdirectory(${FLUTTER_MANAGED_DIR})
 find_package(PkgConfig REQUIRED)
 pkg_check_modules(GTK REQUIRED IMPORTED_TARGET gtk+-3.0)
 pkg_check_modules(AV REQUIRED IMPORTED_TARGET libavformat libavcodec libswscale libavutil)
+pkg_check_modules(LIBVA IMPORTED_TARGET libva)
 
 add_definitions(-DAPPLICATION_ID="${APPLICATION_ID}")
 
@@ -76,6 +77,13 @@ apply_standard_settings(${BINARY_NAME})
 target_link_libraries(${BINARY_NAME} PRIVATE flutter)
 target_link_libraries(${BINARY_NAME} PRIVATE PkgConfig::GTK)
 target_link_libraries(${BINARY_NAME} PRIVATE PkgConfig::AV)
+if(LIBVA_FOUND)
+  message(STATUS "Found libva ${LIBVA_VERSION}; enabling VA-API hardware decoding.")
+  target_compile_definitions(${BINARY_NAME} PRIVATE HAVE_VAAPI)
+  target_link_libraries(${BINARY_NAME} PRIVATE PkgConfig::LIBVA)
+else()
+  message(STATUS "Notice: libva not found; building without VA-API hardware decoding.")
+endif()
 target_link_libraries(${BINARY_NAME} PRIVATE pthread m)
 
 # Run the Flutter tool portions of the build. This must not be removed.

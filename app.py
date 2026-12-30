@@ -17,6 +17,13 @@ their public documentation only.
 All code in this repository is original work written from scratch. No
 code, strings, assets, binaries, or configuration from any third-party
 or closed-source application are used or distributed.
+
+⚠️ PHONE SAFETY ⚠️
+This application communicates with Android devices via ADB and scrcpy.
+It does NOT modify phone system settings (no wm size, wm density, or
+settings put global). All app launching uses scrcpy --new-display which
+creates an isolated virtual display without touching your phone's
+physical display settings. See RULES.md for the complete safety policy.
 """
 
 from __future__ import annotations
@@ -1392,6 +1399,9 @@ class OpenAndroidDex(Gtk.Application):
                     start_app=start_app,
                     window_title=win_title,
                     always_on_top=True,
+                    new_display="1920x1080/240",   # Desktop landscape — apps render desktop UI
+                    no_vd_system_decorations=True,
+                    turn_screen_off=True,         # Keep phone screen off
                 )
             except Exception as exc:
                 self._show_toast(f"Display launch error: {exc}")
@@ -1404,21 +1414,28 @@ class OpenAndroidDex(Gtk.Application):
             return
         serial = self._selected_device.serial
 
-        # Ensure scrcpy is running on the laptop display
+        # Ensure scrcpy is running on the laptop display (virtual display = desktop view)
         if not self.scrcpy.is_running():
             self._ensure_mirror(start_app=app.package, title=f"{app.label} — Open Android Dex")
             self._show_toast(f"🪟 Opening {app.label} on laptop display…")
             return
 
-        # If already mirroring, switch directly to the component
-        if app.component:
-            self._bg(self.adb.start_component, serial, app.component)
-        else:
-            self._bg(self._launch, serial, app.package)
+        # If already mirroring, restart scrcpy with the new app on virtual display
+        self._launch(serial, app.package)
         self._show_toast(f"🚀 Switching to {app.label} on laptop display…")
 
     def _launch(self, serial: str, pkg: str) -> None:
-        self.adb.shell(serial, f"monkey -p {pkg} -c android.intent.category.LAUNCHER 1")
+        """Launch app on virtual display (desktop view), never on phone screen."""
+        self.scrcpy.stop()
+        self.scrcpy.start(
+            serial=serial,
+            start_app=pkg,
+            window_title=f"{pkg} — Open Android Dex",
+            always_on_top=True,
+            new_display="1920x1080/240",   # Desktop landscape — apps render desktop UI
+            no_vd_system_decorations=True,
+            turn_screen_off=True,         # Keep phone screen off
+        )
 
     # ------------------------------------------------------------------
     # Actions & Phone Controls

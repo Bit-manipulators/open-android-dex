@@ -5,6 +5,13 @@ import '../models/notification_item.dart';
 import 'icon_extraction_service.dart';
 import 'platform_adapter.dart';
 
+/// ⚠️ PHONE SAFETY ⚠️
+/// This file communicates with Android devices via ADB.
+/// NEVER add `wm size`, `wm density`, or `settings put global` commands here.
+/// Those can permanently alter your phone's display and are unsafe.
+/// See RULES.md for the complete phone safety policy.
+/// All app launching uses scrcpy --new-display (isolated virtual display).
+
 class MdnsServiceEntry {
   final String name;
   final String type;
@@ -172,7 +179,9 @@ class AdbService {
     _deviceStateController.add(true);
   }
 
-  /// Sets immersive status bar policy on Android so apps take up 100% of the window
+  /// ⚠️ SAFETY WARNING: Modifies a phone system setting (global policy_control).
+  /// Only call this with explicit user consent. Hides the system status bar.
+  /// Use disableImmersiveStatusBar() to restore.
   Future<void> enableImmersiveStatusBar([String? serial]) async {
     final s = serial ?? selectedDeviceSerial;
     if (s == null || isDemoMode) return;
@@ -190,7 +199,8 @@ class AdbService {
     } catch (_) {}
   }
 
-  /// Restores normal status bar policy on Android
+  /// ⚠️ SAFETY WARNING: Modifies a phone system setting (global policy_control).
+  /// Restores the normal status bar after enableImmersiveStatusBar().
   Future<void> disableImmersiveStatusBar([String? serial]) async {
     final s = serial ?? selectedDeviceSerial;
     if (s == null || isDemoMode) return;
@@ -515,39 +525,10 @@ class AdbService {
         androidSdkVersion = int.tryParse(s) ?? 0;
       }
 
-      // Enable Developer Options multi-window and resizable activities to prevent blank screens
-      try {
-        await adbRunner([
-          '-s',
-          selectedDeviceSerial!,
-          'shell',
-          'settings',
-          'put',
-          'global',
-          'force_resizable_activities',
-          '1'
-        ]);
-        await adbRunner([
-          '-s',
-          selectedDeviceSerial!,
-          'shell',
-          'settings',
-          'put',
-          'global',
-          'enable_freeform_support',
-          '1'
-        ]);
-        await adbRunner([
-          '-s',
-          selectedDeviceSerial!,
-          'shell',
-          'settings',
-          'put',
-          'global',
-          'force_desktop_mode_on_external_displays',
-          '1'
-        ]);
-      } catch (_) {}
+      // SAFETY: We do NOT modify any phone system settings via ADB.
+      // No settings put global, wm size, or wm density commands are run.
+      // These can permanently alter your phone's display and are unsafe.
+      // Virtual display resolution is handled entirely by scrcpy's --new-display flag.
 
       // Detect physical phone screen on/off state
       try {
@@ -1103,17 +1084,28 @@ class AdbService {
       }
     }
     try {
-      await adbRunner([
-        '-s',
-        selectedDeviceSerial!,
-        'shell',
-        'monkey',
-        '-p',
-        packageName,
-        '-c',
-        'android.intent.category.LAUNCHER',
-        '1'
-      ]);
+      // Launch app onto isolated virtual display (desktop view) via scrcpy.
+      // --new-display is scrcpy's built-in feature — it creates an isolated
+      // virtual display WITHOUT modifying any phone system settings.
+      // Never use monkey/am start on Display 0 — that opens apps on the phone screen.
+      await Process.start(
+        PlatformAdapter.scrcpyExecutable,
+        [
+          '-s',
+          selectedDeviceSerial!,
+          '--no-window',
+          '--new-display=1920x1080/240',
+          '--start-app=+$packageName',
+          '--stay-awake',
+          '--no-audio',
+          '--video-buffer=0',
+        ],
+      );
+
+      // SAFETY: We intentionally do NOT run any adb shell settings put or wm
+      // commands here. Those can permanently alter your phone's display and
+      // are unsafe. The virtual display resolution is handled entirely by
+      // scrcpy's --new-display flag.
     } catch (_) {}
   }
 

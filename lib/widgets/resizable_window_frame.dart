@@ -60,11 +60,13 @@ class _ResizableWindowFrameState extends State<ResizableWindowFrame> {
           ),
           child: ClipRRect(
             borderRadius:
-                win.isMaximized ? BorderRadius.zero : BorderRadius.circular(9),
+                win.isMaximized ? BorderRadius.zero : BorderRadius.circular(10),
             child: Stack(
               children: [
                 // Window Main Layout: Title bar + Content
                 Column(
+                  mainAxisSize: MainAxisSize.max,
+                  crossAxisAlignment: CrossAxisAlignment.stretch,
                   children: [
                     // Title Bar (Windows 11 Mica styled)
                     _buildTitleBar(context, isActive),

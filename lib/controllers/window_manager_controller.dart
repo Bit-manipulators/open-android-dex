@@ -34,6 +34,15 @@ class WindowManagerController extends ChangeNotifier {
       return;
     }
 
+    // Performance warning: each app window runs its own scrcpy + FFmpeg decode.
+    // 3+ concurrent apps can cause CPU overload and input lag.
+    final openCount = _windows.length;
+    if (openCount >= 3) {
+      debugPrint(
+          '[WindowManagerController] WARNING: $openCount apps already open. '
+          'Each app runs a separate scrcpy+FFmpeg process — opening more may cause lag.');
+    }
+
     // Open all windows in desktop display ratio (16:10 widescreen DeX desktop ratio)
     final rawW = min(desktopSize.width * 0.72, 1080.0).clamp(640.0, 1280.0);
     final winWidth = (rawW.toInt() & ~1).toDouble();

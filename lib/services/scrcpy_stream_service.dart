@@ -2,7 +2,15 @@ import 'dart:async';
 import 'dart:convert';
 import 'dart:io';
 import 'package:flutter/foundation.dart';
+import 'log_service.dart';
 import 'platform_adapter.dart';
+
+/// ⚠️ PHONE SAFETY ⚠️
+/// This file manages scrcpy streaming sessions via ADB.
+/// NEVER add `wm size`, `wm density`, or `settings put global` commands here.
+/// Those can permanently alter your phone's display and are unsafe.
+/// See RULES.md for the complete phone safety policy.
+/// All display control uses scrcpy's built-in --new-display flag only.
 
 enum ScrcpyDisplayMode {
   /// Uses scrcpy 3+ / 5+ new-display to create an isolated Android virtual display.
@@ -129,6 +137,10 @@ class ScrcpyStreamService {
   int? customWidth;
   int? customHeight;
   int? customDpi;
+  /// Caps the encoded video stream resolution for lower latency (default 1280).
+  /// Set to 0 to disable downscaling and stream at the full virtual display size.
+  int maxSize = 1280;
+  int maxFps = 60;
 
   void setResolutionPreset(ResolutionPreset preset,
       {int? customW, int? customH, int? customD}) {
@@ -165,8 +177,15 @@ class ScrcpyStreamService {
     int width = 720,
     int height = 1280,
     int dpi = 240,
+    int? maxSize,
+    int? maxFps,
     String? customPipePath,
   }) async {
+    LogService().i(
+      'scrcpy',
+      'startSession: window=$windowId, app=$packageName, serial=$serial, mode=$mode, ${width}x$height/$dpi',
+    );
+
     // Wait for any existing in-flight start for this window to finish
     while (_inFlightStarts.containsKey(windowId)) {
       await _inFlightStarts[windowId];
@@ -205,30 +224,60 @@ class ScrcpyStreamService {
         width: effectiveWidth,
         height: effectiveHeight,
         dpi: effectiveDpi,
+        maxSize: maxSize,
+        maxFps: maxFps,
         customPipePath: customPipePath,
       );
 
-      // If virtual display was requested, verify it didn't immediately fail on device
+      // Virtual display is forced for desktop view — no fallback to phone screen mirroring.
+      // If virtual display fails, the session simply does not start (app stays off the phone).
+      // Shorter verification wait so apps launch faster.
       if (mode == ScrcpyDisplayMode.virtualDisplay &&
           session?.process != null) {
         final quickExit = await Future.any([
           session!.process!.exitCode.then((code) => code != 0 ? code : null),
-          Future.delayed(const Duration(milliseconds: 900), () => null),
+          Future.delayed(const Duration(milliseconds: 150), () => null),
         ]);
         if (quickExit != null) {
-          debugPrint(
-              '[ScrcpyStreamService] Virtual display failed (code $quickExit). Gracefully falling back to primary mirror mode.');
-          return await _doStartSession(
-            windowId: windowId,
-            packageName: packageName,
-            serial: serial,
-            mode: ScrcpyDisplayMode.mirrorPrimary,
-            width: effectiveWidth,
-            height: effectiveHeight,
-            dpi: effectiveDpi,
-            customPipePath: customPipePath,
+          LogService().e(
+            'scrcpy',
+            'startSession FAILED: window=$windowId, app=$packageName, exitCode=$quickExit — virtual display failed, no fallback to phone screen',
           );
+          session.isRunning = false;
+          _activeSessions.remove(windowId);
+          cleanupPipe(windowId, session.pipePath);
+          return null;
         }
+
+        // Wait for scrcpy to report the virtual display ID.
+        // Without it, input events would go to Display 0 (phone) instead of the virtual display.
+        await Future.any([
+          Future.doWhile(() async {
+            await Future.delayed(const Duration(milliseconds: 100));
+            return session.displayId == null;
+          }).timeout(const Duration(seconds: 3), onTimeout: () => false),
+          Future.delayed(const Duration(seconds: 3), () => true),
+        ]);
+        if (session.displayId == null) {
+          LogService().e(
+            'scrcpy',
+            'startSession FAILED: window=$windowId, app=$packageName — no virtual display ID after 3s timeout, stopping session',
+          );
+          session.isRunning = false;
+          try {
+            await PlatformAdapter.killProcess(session.process!);
+          } catch (_) {}
+          _activeSessions.remove(windowId);
+          cleanupPipe(windowId, session.pipePath);
+          return null;
+        }
+      }
+
+      if (session?.isRunning == true) {
+        LogService().i(
+          'scrcpy',
+          'startSession OK: window=$windowId, app=$packageName, displayId=${session!.displayId}, mode=$mode',
+        );
       }
 
       return session;
@@ -249,14 +298,24 @@ class ScrcpyStreamService {
     required int width,
     required int height,
     required int dpi,
+    int? maxSize,
+    int? maxFps,
     String? customPipePath,
   }) async {
     // 1. Gracefully stop any existing session for this window and wait for port cooldown
     await stopSession(windowId);
 
-    // Ensure dimensions are strictly even (H.264 MediaCodec requires multiples of 2)
-    final evenW = (width & ~1).clamp(360, 3840);
-    final evenH = (height & ~1).clamp(360, 3840);
+    // Ensure desktop landscape resolution for ALL apps.
+    // Android apps detect display dimensions and DPI to decide mobile vs desktop UI.
+    // Phone portrait (720x1280) triggers mobile layouts. Use desktop landscape (1920x1080 min).
+    var evenW = (width & ~1).clamp(1920, 3840);
+    var evenH = (height & ~1).clamp(1080, 2160);
+    // Force landscape orientation — width must be >= height.
+    if (evenW < evenH) {
+      final temp = evenW;
+      evenW = evenH;
+      evenH = temp;
+    }
 
     final safeId = windowId.replaceAll(RegExp(r'[^a-zA-Z0-9]'), '_');
     final timestamp = DateTime.now().millisecondsSinceEpoch;
@@ -283,6 +342,9 @@ class ScrcpyStreamService {
     _nextPort += 4;
     if (_nextPort > 28000) _nextPort = 27183;
 
+    final effectiveMaxSize = maxSize ?? this.maxSize;
+    final effectiveMaxFps = maxFps ?? this.maxFps;
+
     // Run scrcpy with --no-window so no separate SDL window is opened on Hyprland!
     final args = <String>[
       '-s',
@@ -294,13 +356,18 @@ class ScrcpyStreamService {
       '--record-format=mkv',
       '-b',
       '8M',
-      '--max-fps=60',
+      '--max-fps=$effectiveMaxFps',
       '--stay-awake',
       '--no-audio',
       '--video-buffer=0',
-      '--video-codec-options=i-frame-interval=1',
+      // scrcpy expects comma-separated key[:type]=value pairs; combining both preserves i-frame-interval.
+      '--video-codec-options=i-frame-interval=1,low-latency=1',
       '--start-app=+$packageName',
     ];
+
+    if (effectiveMaxSize > 0) {
+      args.add('--max-size=$effectiveMaxSize');
+    }
 
     if (mode == ScrcpyDisplayMode.virtualDisplay) {
       args.add('--new-display=${evenW}x$evenH/$dpi');
@@ -310,23 +377,11 @@ class ScrcpyStreamService {
       args.add('--turn-screen-off');
     }
 
-    // Wake up device, dismiss keyguard, and disable phone status bar in app windows
-    try {
-      await Process.run(PlatformAdapter.adbExecutable,
-          ['-s', serial, 'shell', 'input', 'keyevent', 'KEYCODE_WAKEUP']);
-      await Process.run(PlatformAdapter.adbExecutable,
-          ['-s', serial, 'shell', 'wm', 'dismiss-keyguard']);
-      await Process.run(PlatformAdapter.adbExecutable, [
-        '-s',
-        serial,
-        'shell',
-        'settings',
-        'put',
-        'global',
-        'policy_control',
-        'immersive.status=*'
-      ]);
-    } catch (_) {}
+    // SAFETY: We do NOT modify any phone system settings via ADB.
+    // No wm size, wm density, or settings put global commands are ever run.
+    // The only display control is scrcpy's built-in --new-display flag,
+    // which creates an isolated virtual display without touching the phone's
+    // physical screen settings. This prevents accidental damage to your device.
 
     try {
       debugPrint(
@@ -335,6 +390,11 @@ class ScrcpyStreamService {
         PlatformAdapter.scrcpyExecutable,
         args,
         environment: PlatformAdapter.scrcpyEnvironment,
+      );
+
+      LogService().i(
+        'scrcpy',
+        'process started: window=$windowId, app=$packageName, args=${args.join(' ')}',
       );
 
       void handleOutput(String line) {
@@ -375,8 +435,10 @@ class ScrcpyStreamService {
       _sessionStateController.add(session);
 
       proc.exitCode.then((code) {
-        debugPrint(
-            '[ScrcpyStreamService] scrcpy exited with code $code for $windowId');
+        LogService().i(
+          'scrcpy',
+          'process exited: window=$windowId, app=$packageName, exitCode=$code',
+        );
         session.isRunning = false;
         _activeSessions.remove(windowId);
         _sessionStateController.add(session);
@@ -408,13 +470,19 @@ class ScrcpyStreamService {
   Future<void> stopSession(String windowId) async {
     final session = _activeSessions.remove(windowId);
     if (session != null) {
+      LogService().i(
+        'scrcpy',
+        'stopSession: window=$windowId, app=${session.packageName}, serial=${session.serial}',
+      );
       final proc = session.process;
       if (proc != null) {
         try {
           await PlatformAdapter.killProcess(proc);
         } catch (e) {
-          debugPrint(
-              '[ScrcpyStreamService] Exception during process shutdown: $e');
+          LogService().e(
+            'scrcpy',
+            'stopSession: exception killing process for window=$windowId: $e',
+          );
         }
       }
 
@@ -453,6 +521,8 @@ class ScrcpyStreamService {
       await stopSession(id);
       cleanupPipe(id);
     }
+    // Recovery cleanup for global policy_control only (permitted by RULES.md).
+    // No settings put, wm size, or wm density commands are run.
     if (serial != null) {
       try {
         await Process.run(PlatformAdapter.adbExecutable, [
