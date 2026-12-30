@@ -14,7 +14,8 @@ class LogService {
 
   static const _logFileName = 'open_android_dex.log';
   RandomAccessFile? _logFile;
-  final StreamController<String> _logController = StreamController<String>.broadcast();
+  final StreamController<String> _logController =
+      StreamController<String>.broadcast();
   bool _initialized = false;
 
   /// Initialize the log file. Call once at app startup.
@@ -52,10 +53,12 @@ class LogService {
   void i(String tag, String message) => unawaited(write(tag, 'INFO: $message'));
 
   /// Convenience: warning level log (fire-and-forget)
-  void w(String tag, String message) => unawaited(write(tag, 'WARNING: $message'));
+  void w(String tag, String message) =>
+      unawaited(write(tag, 'WARNING: $message'));
 
   /// Convenience: error level log (fire-and-forget)
-  void e(String tag, String message) => unawaited(write(tag, 'ERROR: $message'));
+  void e(String tag, String message) =>
+      unawaited(write(tag, 'ERROR: $message'));
 
   /// Stream of log entries for UI display (optional).
   Stream<String> get logStream => _logController.stream;

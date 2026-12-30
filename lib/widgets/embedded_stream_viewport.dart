@@ -185,7 +185,8 @@ class _EmbeddedStreamViewportState extends State<EmbeddedStreamViewport> {
       // but the virtual display stays desktop-sized (1920x1080 minimum).
       // Chrome/Firefox check display dimensions to decide mobile vs desktop UI.
       int targetW = (widget.window.width.toInt() & ~1).clamp(1920, 3840);
-      int targetH = ((widget.window.height - 36).toInt() & ~1).clamp(1080, 2160);
+      int targetH =
+          ((widget.window.height - 36).toInt() & ~1).clamp(1080, 2160);
       // Force landscape orientation — width must be >= height.
       if (targetW < targetH) {
         final temp = targetW;
